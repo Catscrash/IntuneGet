@@ -1,4 +1,9 @@
+import { QA_DEPLOYMENT_TEST_PSADT_CONFIG } from '@/lib/qa/deployment-test-config';
 import { createHash } from 'node:crypto';
+import { buildQaPackageIdentityFromWorkflowInput } from '@/lib/qa/package-profile';
+import { buildStoredJobWorkflowInputs } from '@/lib/auto-update/stored-job-workflow-inputs';
+const dependencyResolverMock = vi.hoisted(() => vi.fn().mockResolvedValue([]));
+vi.mock('@/lib/winget-dependencies', async original => ({ ...(await original<typeof import('@/lib/winget-dependencies')>()), resolveWingetPackageDependencies: dependencyResolverMock }));
 import { NextRequest } from 'next/server';
 const securityHoldsMock = vi.hoisted(() => vi.fn().mockResolvedValue(new Map()));
 vi.mock('@/lib/qa/installer-security-holds', async importOriginal => ({ ...(await importOriginal<typeof import('@/lib/qa/installer-security-holds')>()), loadInstallerSecurityHolds: securityHoldsMock }));
@@ -6,6 +11,7 @@ vi.mock('@/lib/customer-upstream-recovery', () => ({ holdCustomerUpstreamJob: vi
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
+  findPackagingWorkflowRunMock,
   findPendingApprovalBlocksMock,
   createServerClientMock,
   getFeatureFlagsMock,
@@ -18,6 +24,7 @@ const {
   enforceQaGateMock,
   getApprovedCuratedReleaseMock,
 } = vi.hoisted(() => ({
+  findPackagingWorkflowRunMock: vi.fn(),
   findPendingApprovalBlocksMock: vi.fn(),
   createServerClientMock: vi.fn(),
   getFeatureFlagsMock: vi.fn(),
@@ -45,7 +52,7 @@ vi.mock('@/lib/db', () => ({ getDatabase: () => ({}) }));
 vi.mock('@/lib/supabase', () => ({ createServerClient: createServerClientMock, isSupabaseServerConfigured: () => true }));
 vi.mock('@/lib/features', () => ({ getFeatureFlags: getFeatureFlagsMock }));
 vi.mock('@/lib/config', () => ({ getAppConfig: () => ({ app: { url: 'https://example.test' } }) }));
-vi.mock('@/lib/github-actions', () => ({ triggerPackagingWorkflow: triggerPackagingWorkflowMock, isGitHubActionsConfigured: () => true }));
+vi.mock('@/lib/github-actions', () => ({ triggerPackagingWorkflow: triggerPackagingWorkflowMock, isGitHubActionsConfigured: () => true, findPackagingWorkflowRun: findPackagingWorkflowRunMock, getGitHubActionsConfig: () => ({ owner: 'fixture', workflowsRepo: 'fixture', ref: 'main', workflowFile: 'package.yml', token: 'synthetic' }) }));
 vi.mock('@/lib/auto-update/cleanup', () => ({
   handleAutoUpdateJobCompletion: handleAutoUpdateJobCompletionMock,
 }));
@@ -84,6 +91,7 @@ vi.mock('@/lib/auto-update/trigger', () => ({
 import { POST } from '@/app/api/updates/trigger/route';
 import { GET } from './route';
 import { InstallerPreflightError } from '@/lib/installer-preflight';
+import { GitHubUnavailableError } from '@/lib/manifest-api';
 import { WorkflowDispatchRateLimitError, WorkflowDispatchUnconfirmedError } from '@/lib/workflow-dispatch-rate-limit';
 import { holdCustomerUpstreamJob } from '@/lib/customer-upstream-recovery';
 import { CURATED_APPS } from '@/lib/curated-catalog/definitions';
@@ -133,7 +141,7 @@ function candidateQuery(rows: Record<string, unknown>[]) {
 
 // Model conditional writes against a live row, not a predetermined response.
 // Each request's read snapshot is independent of later concurrent writes.
-function jobStore(initial: Record<string, unknown>) {
+function jobStore(initial: Record<string, unknown>, touchUpdatedAt = false) {
   const row = structuredClone(initial);
   const writes: ReturnType<typeof chain>[] = [];
   function updateQuery() {
@@ -153,6 +161,7 @@ function jobStore(initial: Record<string, unknown>) {
       });
       if (!matches) return { data: null, error: null };
       Object.assign(row, structuredClone(patch));
+      if (touchUpdatedAt) row.updated_at = new Date().toISOString();
       return { data: structuredClone(row), error: null };
     });
     builder.then = (resolve: (value: unknown) => unknown) => (builder.maybeSingle as () => Promise<unknown>)().then(resolve);
@@ -178,6 +187,37 @@ describe('GET /api/cron/qa-resume', () => {
       item,
       trustedInstallers: [],
     }));
+  });
+
+  it('defers failed demand rebuilding and continues the remaining batch', async () => {
+    const job = {
+      id: 'demand-job', winget_id: 'Vendor.App', version: '1.0', status: 'awaiting_qa',
+      qa_candidate_id: null, architecture: 'x64', qa_resume_due_at: null,
+      package_config: { sourceType: 'winget', installerSha256: 'B'.repeat(64), architecture: 'x64' },
+      is_auto_update: true,
+    };
+    const later = { ...job, id: 'later-job', qa_candidate_id: 'later-candidate' };
+    const store = jobStore(job);
+    let reads = 0;
+    createServerClientMock.mockReturnValue({ from: vi.fn((table: string) => {
+      if (table === 'packaging_jobs') return ++reads === 1
+        ? chain({ data: [structuredClone(job), later], error: null }) : store.updateQuery();
+      if (table === 'qa_candidates') return candidateQuery([{ id: 'later-candidate', status: 'queued' }]);
+      throw new Error('Unexpected table');
+    }) });
+    ensureQaDemandMock.mockRejectedValueOnce(new GitHubUnavailableError(429));
+    const response = await GET(new Request('https://example.test/api/cron/qa-resume', { headers: { authorization: 'Bearer secret' } }));
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ resumed: 0, failed: 0, waiting: 2 });
+    expect(getPackageCompatibilityBlockMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ wingetId: later.winget_id }));
+    expect(store.row.status).toBe('awaiting_qa');
+    expect(Date.parse(String(store.row.qa_resume_due_at))).toBeGreaterThan(Date.now());
+    expect(store.row.qa_candidate_id).toBeNull();
+    expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+    expect(findPendingApprovalBlocksMock).not.toHaveBeenCalled();
+    expect(handleAutoUpdateJobCompletionMock).not.toHaveBeenCalled();
+    expect(JSON.stringify(body)).not.toContain('private upstream');
   });
 
   it.each(['removed', 'metadata mismatch', 'unrecognized preflight', 'retryable', 'unknown', 'concurrent cancel', 'concurrent config', 'concurrent version', 'concurrent candidate', 'write error'])('isolates manifest reconciliation failure from the remaining batch: %s', async kind => {
@@ -347,6 +387,105 @@ describe('GET /api/cron/qa-resume', () => {
     }
   );
 
+  it.each(['passed', 'rate limit', 'unconfirmed', 'dispatch failure', 'retryable preflight', 'missing', 'lookup error', 'profile changed', 'payload mismatch', 'security', 'dependency error', 'concurrent claim', 'result failed', 'result app', 'result version', 'result architecture', 'candidate payload', 'stored payload', 'null profile', 'curated source', 'stale timestamp', 'stale candidate', 'stale profile', 'stale cancel', 'stale archive', 'stale dispatch', 'stale callback', 'stale app', 'stale due', 'stale dependency change', 'stale failed'])('reconciles a customer pass independently of publication: %s', async kind => {
+    getFeatureFlagsMock.mockReturnValue({ localPackager: false });
+    dependencyResolverMock.mockReset();
+    dependencyResolverMock.mockResolvedValue([]);
+    const job = {
+      id: 'customer-pass-job', tenant_id: 'tenant-fake', winget_id: 'Vendor.App', version: '1.0',
+      status: 'awaiting_qa', qa_candidate_id: 'publication-candidate', architecture: 'x64',
+      installer_sha256: 'B'.repeat(64), installer_type: 'exe',
+      updated_at: '2026-11-22T00:00:00Z', created_at: new Date().toISOString(),
+      callback_run_id: null, github_run_id: null, cancelled_at: null, archived_at: null,
+      qa_resume_due_at: null, error_details: null, execution_profile_sha256: '',
+      package_config: { sourceType: 'winget', installerSha256: 'B'.repeat(64), architecture: 'x64', installCommand: '/S' },
+    };
+    const inputs = buildStoredJobWorkflowInputs(job as never, job.package_config as never, {
+      callbackUrl: 'https://example.test/api/package/callback', qaOverride: false, sanitizeAssignments: false,
+    });
+    job.execution_profile_sha256 = buildQaPackageIdentityFromWorkflowInput({ ...inputs, psadtConfig: JSON.stringify(QA_DEPLOYMENT_TEST_PSADT_CONFIG), packageDependencies: [] }).executionProfileSha256;
+    const result = { package_profile_sha256: job.execution_profile_sha256, winget_id: job.winget_id,
+      tested_version: job.version, architecture: 'x64', installer_sha256: job.installer_sha256, outcome: 'Passed' };
+    if (kind === 'result failed') result.outcome = 'Failed';
+    if (kind === 'result app') result.winget_id = 'Other.App';
+    if (kind === 'result version') result.tested_version = '2.0';
+    if (kind === 'result architecture') result.architecture = 'arm64';
+    if (kind === 'stored payload') job.installer_sha256 = 'C'.repeat(64);
+    if (kind === 'null profile') job.execution_profile_sha256 = '';
+    if (kind === 'curated source') job.package_config.sourceType = 'curated';
+    if (kind === 'profile changed' || kind.startsWith('stale ')) job.package_config.installCommand = '/different';
+    if (kind === 'payload mismatch') result.installer_sha256 = 'C'.repeat(64);
+    if (kind === 'dependency error') dependencyResolverMock.mockRejectedValue(new Error('Synthetic unavailable dependency graph'));
+    const store = jobStore(job, true); let reads = 0;
+    ensureQaDemandMock.mockImplementation(async (_client, demandInput) => {
+      const identity = buildQaPackageIdentityFromWorkflowInput(demandInput);
+      if (kind === 'stale timestamp') store.row.updated_at = '2026-11-23T00:00:00Z';
+      if (kind === 'stale candidate') store.row.qa_candidate_id = 'other-candidate';
+      if (kind === 'stale profile') store.row.execution_profile_sha256 = 'E'.repeat(64);
+      if (kind === 'stale cancel') store.row.cancelled_at = '2026-11-23T00:00:00Z';
+      if (kind === 'stale archive') store.row.archived_at = '2026-11-23T00:00:00Z';
+      if (kind === 'stale dispatch') store.row.github_run_id = 'existing-run';
+      if (kind === 'stale callback') store.row.callback_run_id = 'existing-callback';
+      if (kind === 'stale app') store.row.intune_app_id = 'existing-app';
+      if (kind === 'stale due') store.row.qa_resume_due_at = '2026-11-24T00:00:00Z';
+      if (kind === 'stale dependency change') identity.executionProfileSha256 = 'F'.repeat(64);
+      return { identity, candidateId: 'new-profile', state: kind === 'stale failed' ? 'failed' : 'waiting', failureSummary: 'Synthetic failed exact profile' };
+    });
+    const from = vi.fn((table: string) => {
+      if (table === 'packaging_jobs') return ++reads === 1 ? chain({ data: [structuredClone(job)], error: null }) : store.updateQuery();
+      if (table === 'qa_candidates') return candidateQuery([{ id: 'publication-candidate', status: 'error', phase: 'publishing',
+        github_run_id: '123456789', package_profile_sha256: 'D'.repeat(64), winget_id: job.winget_id,
+        version: job.version, architecture: 'x64', installer_sha256: kind === 'candidate payload' ? 'F'.repeat(64) : job.installer_sha256 }]);
+      if (table === 'qa_package_results') return kind === 'lookup error' ? chain({ data: null, error: { message: 'Synthetic lookup error' } })
+        : candidateQuery(kind === 'missing' ? [] : [result]);
+      throw new Error('Unexpected table ' + table);
+    });
+    createServerClientMock.mockReturnValue({ from });
+    enforceQaGateMock.mockImplementation(async () => {
+      if (kind === 'concurrent claim') store.row.execution_profile_sha256 = 'E'.repeat(64);
+      if (kind === 'security') throw new QaGateNotPassedError({ wingetId: job.winget_id, version: job.version,
+        architecture: 'x64', installerSha256: job.installer_sha256, packageProfileSha256: job.execution_profile_sha256, reason: 'reputation' });
+    });
+    triggerPackagingWorkflowMock.mockImplementation(async () => {
+      if (kind === 'rate limit') throw new WorkflowDispatchRateLimitError(429, new Date(Date.now() + 60000).toISOString());
+      if (kind === 'unconfirmed') throw new WorkflowDispatchUnconfirmedError(503, Date.now(), 'a'.repeat(64));
+      if (kind === 'dispatch failure') throw new Error('Synthetic dispatch failure');
+      if (kind === 'retryable preflight') throw new InstallerPreflightError('UPSTREAM_UNAVAILABLE', 'Synthetic preflight failure', true);
+      return { runId: '987654321' };
+    });
+    const response = await GET(new Request('https://example.test/api/cron/qa-resume', { headers: { authorization: 'Bearer secret' } }));
+    expect(response.status).toBe(200);
+    const success = kind === 'passed';
+    const held = ['rate limit', 'unconfirmed', 'retryable preflight'].includes(kind);
+    expect(await response.json()).toMatchObject({ resumed: success ? 1 : 0, failed: ['dispatch failure', 'stale failed'].includes(kind) ? 1 : 0, ...(held ? { held: 1 } : {}) });
+    if (held) {
+      expect(store.row.status).toBe('awaiting_qa');
+      expect(Date.parse(store.row.qa_resume_due_at as string)).toBeGreaterThan(Date.now());
+    }
+    if (kind === 'rate limit') expect(store.row.error_code).toBe('WORKFLOW_DISPATCH_RATE_LIMITED');
+    if (kind === 'unconfirmed') expect(store.row.error_code).toBe('WORKFLOW_DISPATCH_UNCONFIRMED');
+    if (kind === 'dispatch failure') expect(store.row).toMatchObject({ status: 'failed', error_code: 'QA_RESUME_DISPATCH_FAILED' });
+    expect(triggerPackagingWorkflowMock).toHaveBeenCalledTimes(success || held || kind === 'dispatch failure' ? 1 : 0);
+    if (kind === 'profile changed' || kind.startsWith('stale ')) {
+      expect(ensureQaDemandMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ requireExactProfile: true }));
+      expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+      if (kind === 'profile changed' || kind === 'stale failed') {
+        expect(store.row.qa_candidate_id).toBe('new-profile');
+        expect(store.row.execution_profile_sha256).not.toBe(job.execution_profile_sha256);
+        expect(store.row.package_config).toEqual(job.package_config);
+        expect(store.row.status).toBe(kind === 'stale failed' ? 'qa_failed' : 'awaiting_qa');
+      } else {
+        expect(store.row.qa_candidate_id).not.toBe('new-profile');
+      }
+    }
+    if (success) {
+      expect(enforceQaGateMock).toHaveBeenCalledWith(expect.objectContaining({ resolvedPackageDependencies: [], packageProfileSha256: job.execution_profile_sha256 }));
+      expect(ensureQaDemandMock).not.toHaveBeenCalled();
+      expect(store.row.status).toBe('packaging');
+    }
+    expect(from.mock.calls.every(([table]) => ['packaging_jobs', 'qa_candidates', 'qa_package_results'].includes(table))).toBe(true);
+  });
+
   it.each([1, 2, 3].flatMap((jobCount) => [true, false].flatMap((localPackager) =>
     [true, false].flatMap((isAutoUpdate) => [true, false].map((continuity) =>
       ({ jobCount, localPackager, isAutoUpdate, continuity }))))))(
@@ -388,8 +527,10 @@ describe('GET /api/cron/qa-resume', () => {
     }));
     expect.soft(await response.json()).toEqual({ success: true, scanned: jobCount, resumed: 0, failed: 0, waiting: jobCount,
       held: 0, deferred: 0, budgetExhausted: false, reopened: 0, recoveryDeferred: false });
-    expect.soft(updates.update).toHaveBeenCalledExactlyOnceWith({ qa_resume_due_at: expect.any(String) });
-    expect.soft(updates.in).toHaveBeenCalledWith('id', jobs.map(job => job.id));
+    expect.soft(updates.update).toHaveBeenCalledTimes(jobCount);
+    expect.soft(updates.update).toHaveBeenCalledWith({ qa_resume_due_at: expect.any(String) });
+    for (const job of jobs) expect.soft(updates.eq).toHaveBeenCalledWith('id', job.id);
+    expect.soft(updates.is).toHaveBeenCalledWith('qa_resume_due_at', null);
     expect.soft(updates.eq).toHaveBeenCalledWith('status', 'awaiting_qa');
     expect.soft(handleAutoUpdateJobCompletionMock).not.toHaveBeenCalled();
     expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
@@ -581,9 +722,14 @@ describe('GET /api/cron/qa-resume', () => {
       architecture: 'x64', installer_sha256: 'A'.repeat(64), package_config: {},
     }));
     const update = chain({ data: { id: 'verified' }, error: null });
+    const waitingUpdate = chain({ data: null, error: null });
     let packagingCalls = 0;
     createServerClientMock.mockReturnValue({ from: vi.fn((table: string) => {
-      if (table === 'packaging_jobs') return ++packagingCalls === 1 ? chain({ data: jobs, error: null }) : update;
+      if (table === 'packaging_jobs') {
+        packagingCalls++;
+        return packagingCalls === 1 ? chain({ data: jobs, error: null })
+          : packagingCalls === 2 ? update : waitingUpdate;
+      }
       if (table === 'qa_candidates') return chain({ data: { status: 'passed', package_profile_sha256: 'C'.repeat(64) }, error: null });
       if (table === 'qa_package_results') return chain({ data: { outcome: 'Passed' }, error: null });
       throw new Error(`Unexpected table ${table}`);
@@ -592,6 +738,8 @@ describe('GET /api/cron/qa-resume', () => {
     expect(await response.json()).toMatchObject({ resumed: 1, failed: 0, waiting: 1 });
     expect(update.eq).toHaveBeenCalledWith('id', 'verified');
     expect(update.eq).not.toHaveBeenCalledWith('id', 'unverified');
+    expect(waitingUpdate.eq).toHaveBeenCalledWith('id', 'unverified');
+    expect(waitingUpdate.is).toHaveBeenCalledWith('qa_resume_due_at', null);
     expect(handleAutoUpdateJobCompletionMock).not.toHaveBeenCalled();
   });
 
@@ -1204,6 +1352,27 @@ describe('GET /api/cron/qa-resume', () => {
       .toBeLessThan(triggerPackagingWorkflowMock.mock.invocationCallOrder[0]);
   });
 
+  it('records an unlinked architecture refusal without a failed QA claim', async () => {
+    const job = { id: 'architecture-refused', status: 'awaiting_qa', tenant_id: 'tenant-fake',
+      qa_candidate_id: null, winget_id: 'Example.App', version: '1.0', architecture: 'arm64',
+      installer_sha256: 'A'.repeat(64), installer_url: 'https://example.test/setup.exe',
+      execution_profile_sha256: 'B'.repeat(64), package_config: { sourceType: 'winget', architecture: 'arm64', installerSha256: 'A'.repeat(64) } };
+    const store = jobStore(job); let reads = 0;
+    ensureQaDemandMock.mockResolvedValueOnce({ state: 'failed', candidateId: null,
+      identity: { executionProfileSha256: 'B'.repeat(64) }, failureSummary: 'This app is not currently available for deployment.' });
+    createServerClientMock.mockReturnValue({ from: vi.fn((table: string) => {
+      if (table === 'packaging_jobs') return ++reads === 1 ? chain({ data: [structuredClone(store.row)], error: null }) : store.updateQuery();
+      if (table === 'qa_candidates') return candidateQuery([]);
+      throw new Error('Unexpected table ' + table);
+    }) });
+    const response = await GET(new Request('https://example.test/api/cron/qa-resume', { headers: { authorization: 'Bearer secret' } }));
+    expect(await response.json()).toMatchObject({ resumed: 0, failed: 1 });
+    expect(store.row).toMatchObject({ status: 'failed', error_code: 'ARCHITECTURE_UNAVAILABLE', error_category: 'validation', qa_completed_at: null });
+    expect(store.writes.at(-1)!.eq).toHaveBeenCalledWith('status', 'awaiting_qa');
+    expect(handleAutoUpdateJobCompletionMock).toHaveBeenCalledWith(job.id, 'failed', 'This app is not currently available for deployment.');
+    expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+  });
+
   it('releases an unlinked upload immediately when the app payload already passed QA', async () => {
     const job = {
       tenant_id: 'tenant-1', id: 'job-already-passed',
@@ -1297,7 +1466,93 @@ describe('GET /api/cron/qa-resume', () => {
       return { store, run };
     }
 
-    it.each([false, true])('matches the real manual handler input on pinned resume, payload changed: %s', async changed => {
+    it.each([null, '2026-01-01T00:00:00Z'])('keeps a newer hold when preflight waits after reading due time %s', async dueAt => {
+      const { store, run } = setup();
+      Object.assign(store.row, { qa_candidate_id: null, qa_resume_due_at: dueAt });
+      const newerHold = '2030-01-01T00:00:00Z';
+      reconcileCatalogInstallerMock.mockImplementationOnce(async () => {
+        store.row.qa_resume_due_at = newerHold;
+        throw new InstallerPreflightError('PREFLIGHT_UNAVAILABLE', 'synthetic timeout', true);
+      });
+      expect(await (await run()).json()).toMatchObject({ waiting: 1, resumed: 0, failed: 0 });
+      expect(store.row.qa_resume_due_at).toBe(newerHold);
+      expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+    });
+
+    it.each([null, '2026-01-01T00:00:00Z'])('reschedules an unchanged waiting due time %s', async dueAt => {
+      const { store, run } = setup();
+      Object.assign(store.row, { qa_candidate_id: null, qa_resume_due_at: dueAt });
+      reconcileCatalogInstallerMock.mockRejectedValueOnce(new InstallerPreflightError('PREFLIGHT_UNAVAILABLE', 'synthetic timeout', true));
+      const started = Date.now();
+      expect(await (await run()).json()).toMatchObject({ waiting: 1, resumed: 0, failed: 0 });
+      expect(Date.parse(store.row.qa_resume_due_at as string)).toBeGreaterThanOrEqual(started + 60_000);
+      expect(Date.parse(store.row.qa_resume_due_at as string)).toBeLessThanOrEqual(Date.now() + 60_000);
+      expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+    });
+
+    it('preserves the scheduled custom rate limit hold without a manual dispatch identity', async () => {
+      const { store, run } = setup();
+      Object.assign(store.row, { is_auto_update: true, error_code: 'WORKFLOW_DISPATCH_RATE_LIMITED',
+        error_details: { workflow_dispatch_rate_limit_attempts: 1 },
+        package_config: { sourceType: 'custom', installerSha256: 'A'.repeat(64), architecture: 'x64' },
+      });
+      let posted = 0;
+      triggerPackagingWorkflowMock.mockImplementation(async (_input, _ref, options) => {
+        expect(options).toBeUndefined();
+        posted++;
+        return { runId: 123 };
+      });
+      expect(await (await run()).json()).toMatchObject({ resumed: 1, failed: 0 });
+      expect(posted).toBe(1);
+      expect(store.row.status).toBe('packaging');
+      expect(store.row.error_code).toBeNull();
+      expect(store.row.error_details).not.toHaveProperty('workflow_dispatch_unconfirmed_identity');
+      expect(handleAutoUpdateJobCompletionMock).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false].flatMap(isAuto => ['success', '429', '503', 'network', 'invalid', 'local', 'changed', 'callback', 'due', 'budget', 'unconfirmed'].map(mode => ({ isAuto, mode }))))('resumes custom payload without QA work: %j', async ({ isAuto, mode }) => {
+      const { store, run } = setup();
+      Object.assign(store.row, { qa_candidate_id: null, qa_completed_at: null, is_auto_update: isAuto,
+        error_code: mode === 'unconfirmed' ? 'WORKFLOW_DISPATCH_UNCONFIRMED' : 'WORKFLOW_DISPATCH_RATE_LIMITED',
+        qa_resume_due_at: '2026-01-01T00:00:00Z',
+        error_details: { workflow_dispatch_unconfirmed_identity: mode === 'invalid' ? 'bad' : 'b'.repeat(64),
+          workflow_dispatch_rate_limit_attempts: mode === 'budget' ? 5 : 1 },
+        package_config: { sourceType: 'custom', installerSha256: 'A'.repeat(64), architecture: 'x64' },
+      });
+      if (mode === 'local') getFeatureFlagsMock.mockReturnValue({ localPackager: true });
+      let posted = 0;
+      triggerPackagingWorkflowMock.mockImplementation(async (_input, _ref, options) => {
+        if (mode === 'callback') store.row.callback_run_id = 'new-owner';
+        if (mode === 'due') store.row.qa_resume_due_at = '2030-01-01T00:00:00Z';
+        await options.beforeDispatch(mode === 'changed' ? 'c'.repeat(64) : 'b'.repeat(64));
+        posted++;
+        if (['429', 'budget'].includes(mode)) throw new WorkflowDispatchRateLimitError(429, new Date(Date.now()+60000).toISOString());
+        if (['503', 'network'].includes(mode)) throw new WorkflowDispatchUnconfirmedError(mode === '503' ? 503 : null);
+        return { runId: 123 };
+      });
+      const client = createServerClientMock.getMockImplementation()!();
+      await run();
+      expect(ensureQaDemandMock).not.toHaveBeenCalled();
+      expect(reconcileCatalogInstallerMock).not.toHaveBeenCalled();
+      expect(client.from).not.toHaveBeenCalledWith('qa_candidates');
+      expect(client.from).not.toHaveBeenCalledWith('qa_package_results');
+      expect(posted).toBe(['invalid','local','changed','callback','due','unconfirmed'].includes(mode) ? 0 : 1);
+      expect(store.row.qa_completed_at).toBeNull();
+      if (mode === 'unconfirmed') expect(store.row.error_code).toBe('WORKFLOW_DISPATCH_UNRECONCILED');
+      else if (['invalid','local','changed'].includes(mode)) expect(store.row.error_code).toBe('WORKFLOW_DISPATCH_IDENTITY_CHANGED');
+      else if (mode === '429') {
+        expect(store.row.status).toBe('awaiting_qa');
+        expect(store.row.error_details).toMatchObject({ workflow_dispatch_rate_limit_attempts: 2, workflow_dispatch_unconfirmed_identity: 'b'.repeat(64) });
+      } else if (['503','network'].includes(mode)) {
+        expect(store.row.status).toBe('awaiting_qa');
+        expect(store.row.error_details).toHaveProperty('workflow_dispatch_unconfirmed_at');
+      } else if (mode === 'budget') {
+        expect(store.row.status).toBe('failed');
+        expect(handleAutoUpdateJobCompletionMock).toHaveBeenCalled();
+      } else if (mode === 'success') expect(store.row.status).toBe('packaging');
+    });
+
+    it.each([{ custom: false, changed: false }, { custom: false, changed: true }, { custom: true, changed: false }, { custom: true, changed: true }])('matches the real manual handler input on pinned resume: %j', async ({ custom, changed }) => {
       const { store, run } = setup();
       vi.stubEnv('NEXT_PUBLIC_SUPABASE_URL', 'https://fixture.invalid');
       vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'synthetic-fixture-key');
@@ -1308,7 +1563,7 @@ describe('GET /api/cron/qa-resume', () => {
       };
       Object.assign(store.row, { user_id: 'user-test', auto_update_policy_id: policy.id,
         is_auto_update: true, status: 'queued', error_details: null,
-        package_config: { architecture: 'x64', installerSuccessCodes: [0, 3010],
+        package_config: { sourceType: custom ? 'custom' : 'winget', architecture: 'x64', installerSuccessCodes: [0, 3010],
           forceCreate: true, sourceIntuneAppId: null, autoSupersede: false,
           assignmentMigration: { carryOverAssignments: true },
           assignments: [{ target: { '@odata.type': '#microsoft.graph.groupAssignmentTarget', groupId: 'group-test' }, intent: 'required' }],
@@ -1347,7 +1602,10 @@ describe('GET /api/cron/qa-resume', () => {
         const canonical = (v: unknown): unknown => v && typeof v === 'object'
           ? Array.isArray(v) ? v.map(canonical) : Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b)).filter(([, x]) => x !== undefined).map(([k, x]) => [k, canonical(x)])) : v;
         const identity = createHash('sha256').update(JSON.stringify(canonical(inputs))).digest('hex');
-        if (phase === 'manual') throw new WorkflowDispatchUnconfirmedError(503, Date.now(), identity);
+        if (phase === 'manual') {
+          if (custom) { await options.beforeDispatch(identity); throw new WorkflowDispatchRateLimitError(429, new Date(Date.now()+60000).toISOString()); }
+          throw new WorkflowDispatchUnconfirmedError(503, Date.now(), identity);
+        }
         await options.beforeDispatch(identity);
         posted++;
         return { success: true };
@@ -1360,11 +1618,70 @@ describe('GET /api/cron/qa-resume', () => {
       expect(store.row.status).toBe('awaiting_qa');
       if (changed) store.row.install_command = 'installer.exe /different';
       phase = 'resume';
+      ensureQaDemandMock.mockClear();
       expect(await (await run()).json()).toMatchObject({ resumed: changed ? 0 : 1, failed: changed ? 1 : 0 });
       expect(captured).toHaveLength(2);
       if (!changed) expect(captured[1]).toEqual(captured[0]);
-      else expect(store.row.error_code).toBe('WORKFLOW_DISPATCH_IDENTITY_CHANGED');
+      else expect(store.row.error_code).toBe(custom ? 'WORKFLOW_DISPATCH_IDENTITY_CHANGED' : 'WORKFLOW_DISPATCH_UNRECONCILED');
+      if (custom) expect(ensureQaDemandMock).not.toHaveBeenCalled();
       expect(posted).toBe(changed ? 0 : 1);
+    });
+
+    it.each(['found', 'missing', 'read error', 'budget', 'callback', 'due', 'changed', 'local'])('only reconciles custom unknown dispatch: %s', async mode => {
+      const { store, run } = setup();
+      const original = '2026-11-20T10:00:00Z';
+      Object.assign(store.row, { qa_candidate_id: null, qa_completed_at: null,
+        error_code: 'WORKFLOW_DISPATCH_UNCONFIRMED', qa_resume_due_at: '2026-01-01T00:00:00Z',
+        error_details: { workflow_dispatch_unconfirmed_identity: 'b'.repeat(64),
+          workflow_dispatch_unconfirmed_at: original, workflow_dispatch_rate_limit_attempts: mode === 'budget' ? 5 : 1 },
+        package_config: { sourceType: 'custom', installerSha256: 'A'.repeat(64), architecture: 'x64' } });
+      if (mode === 'local') getFeatureFlagsMock.mockReturnValue({ localPackager: true });
+      findPackagingWorkflowRunMock.mockImplementation(async () => {
+        if (mode === 'callback') store.row.callback_run_id = 'new-owner';
+        if (mode === 'due') store.row.qa_resume_due_at = '2030-01-01T00:00:00Z';
+        if (mode === 'read error') throw new Error('synthetic read 429');
+        return ['found', 'callback', 'due'].includes(mode) ? { id: 123 } : null;
+      });
+      let posts = 0;
+      triggerPackagingWorkflowMock.mockImplementation(async (_input, _ref, options) => {
+        await options.beforeDispatch(mode === 'changed' ? 'c'.repeat(64) : 'b'.repeat(64));
+        posts++; return { runId: 999 };
+      });
+      await run();
+      expect(posts).toBe(0);
+      expect(ensureQaDemandMock).not.toHaveBeenCalled();
+      if (mode === 'found') expect(store.row).toMatchObject({ status: 'packaging', github_run_id: '123', packaging_started_at: original });
+      if (['missing','read error'].includes(mode)) expect(store.row).toMatchObject({ status: 'awaiting_qa', error_details: { workflow_dispatch_unconfirmed_at: original, workflow_dispatch_rate_limit_attempts: 2 } });
+      if (mode === 'budget') { expect(store.row.error_code).toBe('WORKFLOW_DISPATCH_UNRECONCILED'); expect(handleAutoUpdateJobCompletionMock).toHaveBeenCalled(); }
+      if (['changed','local'].includes(mode)) expect(store.row.error_code).toBe('WORKFLOW_DISPATCH_UNRECONCILED');
+      if (['callback','due'].includes(mode)) expect(store.row.status).toBe('awaiting_qa');
+    });
+
+    it('retries a temporary reconciliation write failure without terminal cleanup or another POST', async () => {
+      const { store, run } = setup();
+      const original = '2026-11-20T10:00:00Z';
+      Object.assign(store.row, { qa_candidate_id: null, qa_completed_at: null, is_auto_update: true,
+        error_code: 'WORKFLOW_DISPATCH_UNCONFIRMED', qa_resume_due_at: '2026-01-01T00:00:00Z',
+        error_details: { workflow_dispatch_unconfirmed_identity: 'b'.repeat(64), workflow_dispatch_unconfirmed_at: original },
+        package_config: { sourceType: 'custom', installerSha256: 'A'.repeat(64), architecture: 'x64' } });
+      findPackagingWorkflowRunMock.mockResolvedValue({ id: 123 });
+      const update = store.updateQuery;
+      let fail = true;
+      store.updateQuery = () => {
+        if (fail) { fail = false; return chain({ data: null, error: { message: 'synthetic transient write error' } }); }
+        return update();
+      };
+      let posts = 0;
+      triggerPackagingWorkflowMock.mockImplementation(async (_input, _ref, options) => {
+        await options.beforeDispatch('b'.repeat(64)); posts++; return { runId: 999 };
+      });
+      expect(await (await run()).json()).toMatchObject({ failed: 0 });
+      expect(store.row).toMatchObject({ status: 'awaiting_qa', error_code: 'WORKFLOW_DISPATCH_UNCONFIRMED' });
+      expect(handleAutoUpdateJobCompletionMock).not.toHaveBeenCalled();
+      expect(await (await run()).json()).toMatchObject({ resumed: 1, failed: 0 });
+      expect(store.row).toMatchObject({ status: 'packaging', github_run_id: '123', packaging_started_at: original });
+      expect(posts).toBe(0);
+      expect(handleAutoUpdateJobCompletionMock).not.toHaveBeenCalled();
     });
 
     it('holds a fresh unconfirmed dispatch and shares the existing bounded retry budget', async () => {
@@ -1596,7 +1913,7 @@ describe('GET /api/cron/qa-resume', () => {
       expect(await (await run()).json()).toMatchObject({ held: 1, failed: 0 });
       expect(triggerPackagingWorkflowMock).toHaveBeenCalledTimes(2);
       expect(store.row.error_details).toEqual({ workflow_dispatch_rate_limit_attempts: 2,
-        ...(kind === 'unconfirmed' ? { workflow_dispatch_unconfirmed_identity: 'A'.repeat(64) } : {}) });
+        ...(kind === 'unconfirmed' ? { workflow_dispatch_unconfirmed_identity: 'A'.repeat(64), workflow_dispatch_unconfirmed_at: expect.any(String) } : {}) });
       expect(holdCustomerUpstreamJob).toHaveBeenCalledTimes(5);
       expect(enforceQaGateMock).toHaveBeenCalledTimes(4);
       expect(findPendingApprovalBlocksMock).toHaveBeenCalledTimes(3);
@@ -1906,6 +2223,269 @@ describe('GET /api/cron/qa-resume', () => {
     expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
     expect(ensureQaDemandMock).not.toHaveBeenCalled();
     expect(from.mock.calls.some(([name]) => name === 'qa_installer_security_holds')).toBe(false);
+  });
+
+  it('fails closed when resuming a hosted job with allowAvailableUninstall=true while hosted support is disabled', async () => {
+    const prevHostedFlag = process.env.HOSTED_ALLOW_AVAILABLE_UNINSTALL_ENABLED;
+    const prevPublicFlag = process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL;
+    delete process.env.HOSTED_ALLOW_AVAILABLE_UNINSTALL_ENABLED;
+    delete process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL;
+    try {
+      getFeatureFlagsMock.mockReturnValue({ localPackager: false });
+      enforceQaGateMock.mockResolvedValue(undefined);
+      getPackageCompatibilityBlockMock.mockResolvedValue(null);
+      findPendingApprovalBlocksMock.mockResolvedValue([]);
+      const hash = 'A'.repeat(64);
+      const profile = 'B'.repeat(64);
+      const job = {
+        id: 'job-hosted-uninstall-blocked',
+        status: 'awaiting_qa',
+        tenant_id: 'tenant-1',
+        winget_id: 'Example.App',
+        display_name: 'Example App',
+        publisher: 'Example',
+        version: '1.0',
+        architecture: 'x64',
+        installer_type: 'exe',
+        installer_url: 'https://example.test/app.exe',
+        installer_sha256: hash,
+        install_command: 'app.exe /S',
+        uninstall_command: 'app.exe /U',
+        install_scope: 'machine',
+        detection_rules: [],
+        execution_profile_sha256: profile,
+        qa_candidate_id: 'cand-pass',
+        package_config: {
+          sourceType: 'winget',
+          architecture: 'x64',
+          installerSha256: hash,
+          allowAvailableUninstall: true,
+        },
+        error_code: null,
+        error_details: null,
+        cancelled_at: null,
+        archived_at: null,
+        github_run_id: null,
+        callback_run_id: null,
+        intune_app_id: null,
+        qa_resume_due_at: null,
+        updated_at: '2026-11-27T00:00:00Z',
+      };
+      const candidate = {
+        id: 'cand-pass',
+        status: 'passed',
+        phase: 'completed',
+        github_run_id: '42',
+        failure_summary: null,
+        winget_id: job.winget_id,
+        version: job.version,
+        architecture: job.architecture,
+        installer_sha256: hash,
+        package_profile_sha256: profile,
+      };
+      const store = jobStore(job);
+      let calls = 0;
+      const from = vi.fn((table: string) => {
+        if (table === 'packaging_jobs') return ++calls === 1 ? chain({ data: [structuredClone(store.row)], error: null }) : store.updateQuery();
+        if (table === 'qa_candidates') return candidateQuery([candidate]);
+        if (table === 'qa_package_results') return chain({ data: { outcome: 'Passed' }, error: null });
+        throw new Error('Unexpected table ' + table);
+      });
+      createServerClientMock.mockReturnValue({ from });
+      const response = await GET(new Request('https://example.test/api/cron/qa-resume', { headers: { authorization: 'Bearer secret' } }));
+      const result = await response.json();
+      expect(result).toMatchObject({ failed: 1, resumed: 0 });
+      expect(store.row.status).toBe('failed');
+      expect(store.row.error_code).toBe('ALLOW_AVAILABLE_UNINSTALL_UNSUPPORTED_HOSTED');
+      expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+      expect(handleAutoUpdateJobCompletionMock).toHaveBeenCalledWith(job.id, 'failed', expect.stringMatching(/allow available uninstall/i));
+    } finally {
+      if (prevHostedFlag === undefined) delete process.env.HOSTED_ALLOW_AVAILABLE_UNINSTALL_ENABLED;
+      else process.env.HOSTED_ALLOW_AVAILABLE_UNINSTALL_ENABLED = prevHostedFlag;
+      if (prevPublicFlag === undefined) delete process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL;
+      else process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL = prevPublicFlag;
+    }
+  });
+
+  it('reconciles an earlier WORKFLOW_DISPATCH_UNCONFIRMED job with allowAvailableUninstall=true even when hosted support is disabled', async () => {
+    const prevHostedFlag = process.env.HOSTED_ALLOW_AVAILABLE_UNINSTALL_ENABLED;
+    const prevPublicFlag = process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL;
+    delete process.env.HOSTED_ALLOW_AVAILABLE_UNINSTALL_ENABLED;
+    delete process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL;
+    try {
+      getFeatureFlagsMock.mockReturnValue({ localPackager: false });
+      enforceQaGateMock.mockResolvedValue(undefined);
+      getPackageCompatibilityBlockMock.mockResolvedValue(null);
+      findPendingApprovalBlocksMock.mockResolvedValue([]);
+      const hash = 'A'.repeat(64);
+      const profile = 'B'.repeat(64);
+      const dispatchIdentity = 'c'.repeat(64);
+      const job = {
+        id: 'job-hosted-unconfirmed-reconcile',
+        status: 'awaiting_qa',
+        tenant_id: 'tenant-1',
+        winget_id: 'Example.App',
+        display_name: 'Example App',
+        publisher: 'Example',
+        version: '1.0',
+        architecture: 'x64',
+        installer_type: 'exe',
+        installer_url: 'https://example.test/app.exe',
+        installer_sha256: hash,
+        install_command: 'app.exe /S',
+        uninstall_command: 'app.exe /U',
+        install_scope: 'machine',
+        detection_rules: [],
+        execution_profile_sha256: profile,
+        qa_candidate_id: 'cand-pass',
+        package_config: {
+          sourceType: 'custom',
+          architecture: 'x64',
+          installerSha256: hash,
+          allowAvailableUninstall: true,
+        },
+        error_code: 'WORKFLOW_DISPATCH_UNCONFIRMED',
+        error_details: {
+          workflow_dispatch_unconfirmed_identity: dispatchIdentity,
+          workflow_dispatch_unconfirmed_at: '2026-11-27T19:00:00.000Z',
+        },
+        cancelled_at: null,
+        archived_at: null,
+        github_run_id: null,
+        callback_run_id: null,
+        intune_app_id: null,
+        qa_resume_due_at: null,
+        updated_at: '2026-11-27T19:01:00.000Z',
+      };
+      const candidate = {
+        id: 'cand-pass',
+        status: 'passed',
+        phase: 'completed',
+        github_run_id: '42',
+        failure_summary: null,
+        winget_id: job.winget_id,
+        version: job.version,
+        architecture: job.architecture,
+        installer_sha256: hash,
+        package_profile_sha256: profile,
+      };
+      const store = jobStore(job);
+      let calls = 0;
+      const from = vi.fn((table: string) => {
+        if (table === 'packaging_jobs') return ++calls === 1 ? chain({ data: [structuredClone(store.row)], error: null }) : store.updateQuery();
+        if (table === 'qa_candidates') return candidateQuery([candidate]);
+        if (table === 'qa_package_results') return chain({ data: { outcome: 'Passed' }, error: null });
+        throw new Error('Unexpected table ' + table);
+      });
+      createServerClientMock.mockReturnValue({ from });
+      triggerPackagingWorkflowMock.mockImplementation(async (_inputs: unknown, _cfg: unknown, opts?: { beforeDispatch?: (id: string) => Promise<void> }) => {
+        await opts?.beforeDispatch?.(dispatchIdentity);
+        return { triggered: true };
+      });
+      findPackagingWorkflowRunMock.mockResolvedValue({ id: 987654321 });
+
+      const response = await GET(new Request('https://example.test/api/cron/qa-resume', { headers: { authorization: 'Bearer secret' } }));
+      const result = await response.json();
+      expect(result).toMatchObject({ resumed: 1, failed: 0 });
+      expect(store.row.status).toBe('packaging');
+      expect(store.row.github_run_id).toBe('987654321');
+      expect(store.row.error_code).toBeNull();
+      expect(store.row.error_details).toBeNull();
+      expect(triggerPackagingWorkflowMock).toHaveBeenCalledWith(
+        expect.anything(),
+        undefined,
+        expect.objectContaining({ reconcileUnconfirmedDispatch: true })
+      );
+    } finally {
+      if (prevHostedFlag === undefined) delete process.env.HOSTED_ALLOW_AVAILABLE_UNINSTALL_ENABLED;
+      else process.env.HOSTED_ALLOW_AVAILABLE_UNINSTALL_ENABLED = prevHostedFlag;
+      if (prevPublicFlag === undefined) delete process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL;
+      else process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL = prevPublicFlag;
+    }
+  });
+
+  it('preserves WORKFLOW_DISPATCH_UNRECONCILED pre-claim for non-reconcilable unconfirmed hosted jobs when hosted support is disabled', async () => {
+    const prevHostedFlag = process.env.HOSTED_ALLOW_AVAILABLE_UNINSTALL_ENABLED;
+    const prevPublicFlag = process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL;
+    delete process.env.HOSTED_ALLOW_AVAILABLE_UNINSTALL_ENABLED;
+    delete process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL;
+    try {
+      getFeatureFlagsMock.mockReturnValue({ localPackager: false });
+      enforceQaGateMock.mockResolvedValue(undefined);
+      getPackageCompatibilityBlockMock.mockResolvedValue(null);
+      findPendingApprovalBlocksMock.mockResolvedValue([]);
+      const hash = 'A'.repeat(64);
+      const profile = 'B'.repeat(64);
+      const job = {
+        id: 'job-hosted-unconfirmed-noncustom',
+        status: 'awaiting_qa',
+        tenant_id: 'tenant-1',
+        winget_id: 'Example.App',
+        display_name: 'Example App',
+        publisher: 'Example',
+        version: '1.0',
+        architecture: 'x64',
+        installer_type: 'exe',
+        installer_url: 'https://example.test/app.exe',
+        installer_sha256: hash,
+        install_command: 'app.exe /S',
+        uninstall_command: 'app.exe /U',
+        install_scope: 'machine',
+        detection_rules: [],
+        execution_profile_sha256: profile,
+        qa_candidate_id: 'cand-pass',
+        package_config: {
+          sourceType: 'winget',
+          architecture: 'x64',
+          installerSha256: hash,
+          allowAvailableUninstall: true,
+        },
+        error_code: 'WORKFLOW_DISPATCH_UNCONFIRMED',
+        error_details: {
+          workflow_dispatch_unconfirmed_identity: 'd'.repeat(64),
+          workflow_dispatch_unconfirmed_at: '2026-11-27T19:00:00.000Z',
+        },
+        cancelled_at: null,
+        archived_at: null,
+        github_run_id: null,
+        callback_run_id: null,
+        intune_app_id: null,
+        qa_resume_due_at: null,
+        updated_at: '2026-11-27T19:01:00.000Z',
+      };
+      const candidate = {
+        id: 'cand-pass',
+        status: 'passed',
+        phase: 'completed',
+        github_run_id: '42',
+        failure_summary: null,
+        winget_id: job.winget_id,
+        version: job.version,
+        architecture: job.architecture,
+        installer_sha256: hash,
+        package_profile_sha256: profile,
+      };
+      const store = jobStore(job);
+      let calls = 0;
+      const from = vi.fn((table: string) => {
+        if (table === 'packaging_jobs') return ++calls === 1 ? chain({ data: [structuredClone(store.row)], error: null }) : store.updateQuery();
+        if (table === 'qa_candidates') return candidateQuery([candidate]);
+        if (table === 'qa_package_results') return chain({ data: { outcome: 'Passed' }, error: null });
+        throw new Error('Unexpected table ' + table);
+      });
+      createServerClientMock.mockReturnValue({ from });
+      const response = await GET(new Request('https://example.test/api/cron/qa-resume', { headers: { authorization: 'Bearer secret' } }));
+      const result = await response.json();
+      expect(result).toMatchObject({ failed: 1, resumed: 0 });
+      expect(store.row.status).toBe('failed');
+      expect(store.row.error_code).toBe('WORKFLOW_DISPATCH_UNRECONCILED');
+      expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+    } finally {
+      if (prevHostedFlag === undefined) delete process.env.HOSTED_ALLOW_AVAILABLE_UNINSTALL_ENABLED;
+      else process.env.HOSTED_ALLOW_AVAILABLE_UNINSTALL_ENABLED = prevHostedFlag;
+      if (prevPublicFlag === undefined) delete process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL;
+      else process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL = prevPublicFlag;
+    }
   });
 
 });

@@ -6,6 +6,7 @@
  */
 
 import { isAutoUpdateScope } from '@/types/update-policies';
+import { hasInvalidAllowAvailableUninstall } from '@/lib/allow-available-uninstall';
 import { NextRequest, NextResponse } from 'next/server';
 import { getDatabase } from '@/lib/db';
 import { parseAccessToken } from '@/lib/auth-utils';
@@ -78,6 +79,9 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
     const db = getDatabase();
     if (body.auto_update_scope !== undefined && !isAutoUpdateScope(body.auto_update_scope)) {
       return NextResponse.json({ error: 'Invalid auto_update_scope' }, { status: 400 });
+    }
+    if (hasInvalidAllowAvailableUninstall(body.deployment_config)) {
+      return NextResponse.json({ error: 'deployment_config.allowAvailableUninstall must be a boolean' }, { status: 400 });
     }
 
     // Read it first so the validation below can fall back to what is already

@@ -7,6 +7,7 @@ import { isExactPackagingRun } from './runner-loss';
  */
 
 import { createHash, createHmac } from 'node:crypto';
+import { isHostedAllowAvailableUninstallEnabled } from '@/lib/allow-available-uninstall';
 import { dispatchRateLimitError, WorkflowDispatchUnconfirmedError } from './workflow-dispatch-rate-limit';
 import { CuratedCatalogError, isCuratedPackageId } from '@/lib/curated-catalog/core.mjs';
 import { authorizeCuratedWorkflow } from '@/lib/curated-catalog/server';
@@ -32,8 +33,12 @@ import {
 } from './winget-dependencies';
 import type { Win32CartItem } from '@/types/upload';
 import type { NormalizedInstaller } from '@/types/winget';
+import { getDatabase } from '@/lib/db';
+import { acquireGraphToken } from '@/lib/graph-token';
 
 export interface WorkflowInputs {
+  updateMode?: 'create' | 'sameApp';
+  targetIntuneAppId?: string;
   jobId: string;
   tenantId: string;
   wingetId: string;
@@ -60,6 +65,7 @@ export interface WorkflowInputs {
   espProfiles?: string; // JSON-serialized EspProfileSelection[]
   relationships?: string; // JSON-serialized AppRelationship[]
   installScope?: 'machine' | 'user'; // Install scope for per-user vs per-machine
+  allowAvailableUninstall?: boolean; // Win32-only; omitted when undefined or sameApp
   forceCreate?: boolean; // Skip duplicate check and force create new app
   qaOverride?: boolean; // Server-side QA acknowledgement; never forwarded to GitHub
   securityOverride?: boolean; // Server-side only, like qaOverride
@@ -136,8 +142,44 @@ export async function triggerPackagingWorkflow(
   inputs: WorkflowInputs,
   config?: GitHubActionsConfig,
   options?: { skipRunCapture?: boolean; requireQaPass?: boolean;
-    newJobAdmission?: boolean; beforeDispatch?: (identity: string) => Promise<void> }
+    newJobAdmission?: boolean; reconcileUnconfirmedDispatch?: boolean; beforeDispatch?: (identity: string) => Promise<void> }
 ): Promise<TriggerResult> {
+  let sameAppOwner: string | undefined;
+  // Bind explicit content replacement to an existing deployment.
+  if (inputs.updateMode === 'sameApp') {
+    // All deferred dispatch callers enter here again. Re-read persisted ownership
+    // and the live target rather than trusting an earlier cart admission.
+    if (inputs.forceCreate) throw new Error('Same app updates cannot force create.');
+    const target = inputs.targetIntuneAppId?.toLowerCase();
+    if (!target || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(target)) {
+      throw new Error('Same app stored job binding is invalid.');
+    }
+    const db = getDatabase();
+    const job = await db.jobs.getById(inputs.jobId);
+    const stored = job?.package_config as unknown as Win32CartItem | undefined;
+    if (!job?.user_id || job.id !== inputs.jobId || job.tenant_id !== inputs.tenantId || job.winget_id !== inputs.wingetId ||
+        job.version !== inputs.version || job.archived_at || job.cancelled_at ||
+        !['queued', 'awaiting_qa', 'packaging'].includes(job.status) || stored?.updateMode !== 'sameApp' ||
+        stored.targetIntuneAppId?.toLowerCase() !== target || stored.wingetId !== inputs.wingetId) {
+      throw new Error('Same app stored job binding changed.');
+    }
+    sameAppOwner = job.user_id;
+    const deployed = await db.jobs.getLatestDeployed(job.user_id, inputs.tenantId, inputs.wingetId, target);
+    if (!deployed || deployed.user_id !== job.user_id || deployed.tenant_id !== inputs.tenantId ||
+        deployed.winget_id !== inputs.wingetId || deployed.status !== 'deployed' ||
+        deployed.archived_at != null || deployed.intune_app_id?.toLowerCase() !== target) {
+      throw new Error('Same app target is not an active deployment.');
+    }
+    const { accessToken } = await acquireGraphToken(inputs.tenantId);
+    const response = await fetch(`https://graph.microsoft.com/beta/deviceAppManagement/mobileApps/${target}?$select=id`,
+      { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(10_000) });
+    if (response.status !== 200) throw new Error('Same app target is unavailable.');
+    const app = await response.json();
+    if (app?.id?.toLowerCase() !== target || app?.['@odata.type'] !== '#microsoft.graph.win32LobApp') {
+      throw new Error('Same app target is unavailable.');
+    }
+
+  }
   const cfg = config || getGitHubActionsConfig();
 
   let effectiveInputs = inputs;
@@ -350,20 +392,26 @@ export async function triggerPackagingWorkflow(
           uninstallCommand: inputs.uninstallCommand,
         },
         config: {
+          ...(inputs.updateMode === 'sameApp' ? { updateMode: 'sameApp', targetIntuneAppId: inputs.targetIntuneAppId!.toLowerCase() } : {}),
           psadtConfig: normalizedPackageInput?.psadtConfigJson || inputs.psadtConfig || '{}',
           detectionRules:
             normalizedPackageInput?.detectionRulesJson || inputs.detectionRules || '[]',
           requirementRules: inputs.requirementRules || '[]',
-          assignments: inputs.assignments || '[]',
-          categories: inputs.categories || '[]',
-          espProfiles: inputs.espProfiles || '[]',
-          relationships: inputs.relationships || '[]',
+          assignments: inputs.updateMode === 'sameApp' ? '[]' : inputs.assignments || '[]',
+          categories: inputs.updateMode === 'sameApp' ? '[]' : inputs.categories || '[]',
+          espProfiles: inputs.updateMode === 'sameApp' ? '[]' : inputs.espProfiles || '[]',
+          ...(inputs.updateMode === 'sameApp' ? {} : { relationships: inputs.relationships || '[]' }),
           installScope: inputs.installScope || 'machine',
-          forceCreate: inputs.forceCreate ? 'true' : 'false',
-          sourceIntuneAppId: inputs.sourceIntuneAppId || '',
-          carryOverAssignments: inputs.carryOverAssignments ? 'true' : 'false',
-          removeAssignmentsFromPreviousApp: inputs.removeAssignmentsFromPreviousApp ? 'true' : 'false',
-          autoSupersede: inputs.autoSupersede ? 'true' : 'false',
+          ...(inputs.updateMode !== 'sameApp' &&
+            typeof inputs.allowAvailableUninstall === 'boolean' &&
+            (inputs.allowAvailableUninstall === true || isHostedAllowAvailableUninstallEnabled())
+            ? { allowAvailableUninstall: inputs.allowAvailableUninstall ? 'true' : 'false' }
+            : {}),
+          forceCreate: inputs.updateMode !== 'sameApp' && inputs.forceCreate ? 'true' : 'false',
+          sourceIntuneAppId: inputs.updateMode === 'sameApp' ? '' : inputs.sourceIntuneAppId || '',
+          carryOverAssignments: inputs.updateMode !== 'sameApp' && inputs.carryOverAssignments ? 'true' : 'false',
+          removeAssignmentsFromPreviousApp: inputs.updateMode !== 'sameApp' && inputs.removeAssignmentsFromPreviousApp ? 'true' : 'false',
+          autoSupersede: inputs.updateMode !== 'sameApp' && inputs.autoSupersede ? 'true' : 'false',
           supersedenceType: inputs.supersedenceType || '',
         },
       },
@@ -374,8 +422,31 @@ export async function triggerPackagingWorkflow(
     packageProfileSha256: packageProfileSha256 ?? null,
     curatedReleaseId: inputs.curatedReleaseId ?? null,
   })).digest('hex');
+  const hostedAllowAvailableUninstallBlocked =
+    inputs.updateMode !== 'sameApp' &&
+    inputs.allowAvailableUninstall === true &&
+    !isHostedAllowAvailableUninstallEnabled();
+  if (hostedAllowAvailableUninstallBlocked && !options?.reconcileUnconfirmedDispatch) {
+    throw new Error(
+      'Hosted packaging does not yet support Allow available uninstall. Disable this option or use the self-hosted packager.'
+    );
+  }
   await options?.beforeDispatch?.(dispatchIdentity);
+  if (hostedAllowAvailableUninstallBlocked) {
+    throw new Error(
+      'Hosted packaging does not yet support Allow available uninstall. Disable this option or use the self-hosted packager.'
+    );
+  }
   const newAdmissionIdentity = options?.newJobAdmission && inputs.sourceType !== 'custom' ? dispatchIdentity : undefined;
+  if (inputs.updateMode === 'sameApp') {
+    const current = await getDatabase().jobs.getById(inputs.jobId);
+    const stored = current?.package_config as unknown as Win32CartItem | undefined;
+    if (!current || current.user_id !== sameAppOwner || current.cancelled_at || current.archived_at || !['queued', 'awaiting_qa', 'packaging'].includes(current.status) ||
+        current.tenant_id !== inputs.tenantId || current.winget_id !== inputs.wingetId || current.version !== inputs.version ||
+        stored?.updateMode !== 'sameApp' || stored.targetIntuneAppId?.toLowerCase() !== inputs.targetIntuneAppId?.toLowerCase()) {
+      throw new Error('Same app stored job binding changed before dispatch.');
+    }
+  }
   const response = await fetch(url, {
     method: 'POST',
     headers: {

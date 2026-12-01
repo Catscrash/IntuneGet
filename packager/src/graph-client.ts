@@ -135,7 +135,7 @@ export class GraphClient {
           method,
           headers: {
             Authorization: `Bearer ${token}`,
-            ...(method === 'DELETE' ? {} : { 'Content-Type': 'application/json' }),
+            ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
           },
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         });
@@ -184,7 +184,7 @@ export class GraphClient {
   /**
    * Make a POST request to Graph API
    */
-  async post<T = unknown>(path: string, body: unknown): Promise<T> {
+  async post<T = unknown>(path: string, body?: unknown): Promise<T> {
     // Handle empty responses
     const text = await this.request('POST', path, body);
     return (text ? JSON.parse(text) : {}) as T;

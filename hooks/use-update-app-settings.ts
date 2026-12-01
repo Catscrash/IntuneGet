@@ -1,5 +1,7 @@
 'use client';
 
+import type { AppRelationship } from '@/types/intune';
+
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useMicrosoftAuth } from './useMicrosoftAuth';
 import { useMspOptional } from './useMspOptional';
@@ -11,6 +13,9 @@ interface UpdateAppSettingsRequest {
   assignments?: PackageAssignment[];
   categories?: IntuneAppCategorySelection[];
   customRequirementScript?: string;
+  relationships?: AppRelationship[];
+  baselineRelationships?: AppRelationship[];
+  allowAvailableUninstall?: boolean;
 }
 
 export function useUpdateAppSettings() {
@@ -20,7 +25,7 @@ export function useUpdateAppSettings() {
   const tenantKey = isMspUser ? selectedTenantId || 'primary' : 'self';
 
   const mutation = useMutation<{ success: boolean }, Error, UpdateAppSettingsRequest>({
-    mutationFn: async ({ intuneAppId, wingetId, assignments, categories, customRequirementScript }) => {
+    mutationFn: async ({ intuneAppId, wingetId, assignments, categories, customRequirementScript, relationships, baselineRelationships, allowAvailableUninstall }) => {
       const token = await getAccessToken();
       if (!token) {
         throw new Error('Not authenticated');
@@ -37,7 +42,7 @@ export function useUpdateAppSettings() {
               ? { 'X-MSP-Tenant-Id': selectedTenantId }
               : {}),
           },
-          body: JSON.stringify({ assignments, categories, customRequirementScript, wingetId }),
+          body: JSON.stringify({ assignments, categories, customRequirementScript, wingetId, relationships, baselineRelationships, allowAvailableUninstall }),
         }
       );
 

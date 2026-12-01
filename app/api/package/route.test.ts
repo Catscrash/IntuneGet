@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { STALE_JOB_TIMEOUT_MINUTES, STALE_JOB_ERROR_MESSAGE } from '@/lib/stale-jobs';
 import type { PackagingJob } from '@/lib/db/types';
+import { buildStoredJobWorkflowInputs } from '@/lib/auto-update/stored-job-workflow-inputs';
 import { WorkflowDispatchRateLimitError, WorkflowDispatchUnconfirmedError } from '@/lib/workflow-dispatch-rate-limit';
 
 const {
   getDatabaseMock,
+  getLatestDeployedMock,
   getByUserIdMock,
   enrichQaMock,
   getByTenantIdMock,
@@ -37,6 +39,7 @@ const {
   reputationFetch: vi.fn(),
   curatedState: { envelope: {} as Record<string, unknown> },
   getDatabaseMock: vi.fn(),
+  getLatestDeployedMock: vi.fn(),
   getByUserIdMock: vi.fn(),
   enrichQaMock: vi.fn(async (jobs: PackagingJob[]) => jobs),
   getByTenantIdMock: vi.fn(),
@@ -136,8 +139,8 @@ vi.mock('@/lib/supabase', async () => {
 });
 
 vi.mock('@/lib/msp/tenant-resolution', () => ({
-  resolveTargetTenantId: vi.fn(async ({ tokenTenantId }: { tokenTenantId: string }) => ({
-    tenantId: tokenTenantId,
+  resolveTargetTenantId: vi.fn(async ({ tokenTenantId, requestedTenantId }: { tokenTenantId: string; requestedTenantId?: string }) => ({
+    tenantId: requestedTenantId || tokenTenantId,
     errorResponse: null,
   })),
 }));
@@ -435,6 +438,7 @@ describe('POST /api/package (workflow dispatch)', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    getLatestDeployedMock.mockResolvedValue(null);
     delete process.env.QA_MAINTENANCE_MODE;
     delete process.env.QA_DEFERRED_CUSTOMER_UPLOADS_UNTIL;
     // Re-established per test because clearAllMocks() drops call history but
@@ -444,6 +448,7 @@ describe('POST /api/package (workflow dispatch)', () => {
     isSupabaseServerConfiguredMock.mockReturnValue(true);
     getDatabaseMock.mockReturnValue({
       jobs: {
+        getLatestDeployed: getLatestDeployedMock,
         create: createMock,
         update: updateMock,
         getApprovalFailures: getApprovalFailuresMock,
@@ -580,6 +585,87 @@ describe('POST /api/package (workflow dispatch)', () => {
     });
     expect(createMock).not.toHaveBeenCalled();
     expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { updateMode: 'sameApp' },
+    { targetIntuneAppId: '11111111-1111-4111-8111-111111111111' },
+  ])('rejects unsupported client same-app binding before accepting any item: %j', async binding => {
+    const response = await POST(new NextRequest('http://localhost:3000/api/package', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: [makeWin32Item(), makeWin32Item(binding)] }),
+    }));
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toBe('Same-app content updates are not available yet');
+    expect(getDatabaseMock).not.toHaveBeenCalled();
+    expect(createMock).not.toHaveBeenCalled();
+    expect(enforceInstallerPreflightMock).not.toHaveBeenCalled();
+    expect(ensureQaDemandMock).not.toHaveBeenCalled();
+    expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { updateMode: 'unknown' },
+    { updateMode: 'sameApp', targetIntuneAppId: 'not-a-guid' },
+    ...[{ appSource: 'store' }, { sourceType: 'custom' }, { forceCreate: true }, { sourceIntuneAppId: 'old' }, { autoSupersede: true }, { assignmentMigration: {} }, { categories: [] }, { relationships: [] }, { assignments: [] }, { espProfiles: [] }].map(extra => ({ updateMode: 'sameApp', targetIntuneAppId: '11111111-1111-4111-8111-111111111111', ...extra })),
+  ])('rejects incompatible same-app binding before database access: %j', async binding => {
+    const response = await POST(new NextRequest('http://localhost/api/package', { method: 'POST', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' }, body: JSON.stringify({ items: [makeWin32Item(binding)] }) }));
+    expect(response.status).toBe(400);
+    expect(getDatabaseMock).not.toHaveBeenCalled();
+    expect(createMock).not.toHaveBeenCalled();
+    expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the current retry user and resolved MSP tenant against deployment history', async () => {
+    parseAccessTokenMock.mockResolvedValue({ userId: 'retry-user', tenantId: 'token-tenant', userEmail: 'fixture@example.test' });
+    getLatestDeployedMock.mockResolvedValue(null);
+    const response = await POST(new NextRequest('http://localhost/api/package', { method: 'POST', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json', 'X-MSP-Tenant-Id': 'resolved-tenant' }, body: JSON.stringify({ items: [makeWin32Item({ updateMode: 'sameApp', targetIntuneAppId: '11111111-1111-4111-8111-111111111111' })] }) }));
+    expect(response.status).toBe(409);
+    expect(getLatestDeployedMock).toHaveBeenCalledWith('retry-user', 'resolved-tenant', 'Test.App', '11111111-1111-4111-8111-111111111111');
+    expect(createMock).not.toHaveBeenCalled();
+    expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects request forceCreate for a same-app update before database access', async () => {
+    const response = await POST(new NextRequest('http://localhost/api/package', { method: 'POST', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' }, body: JSON.stringify({ forceCreate: true, items: [makeWin32Item({ updateMode: 'sameApp', targetIntuneAppId: '11111111-1111-4111-8111-111111111111' })] }) }));
+    expect(response.status).toBe(400);
+    expect(getDatabaseMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['history miss', null, 200, 409, 'SAME_APP_TARGET_NOT_DEPLOYED'],
+    ['missing Graph app', true, 404, 409, 'SAME_APP_TARGET_MISSING'],
+    ['Graph error', true, 500, 503, 'SAME_APP_TARGET_UNAVAILABLE'],
+    ['wrong app type', true, 200, 409, 'SAME_APP_TARGET_MISSING'],
+    ['wrong app id', true, 200, 409, 'SAME_APP_TARGET_MISSING'],
+    ['wrong user history', true, 200, 409, 'SAME_APP_TARGET_NOT_DEPLOYED'],
+    ['wrong tenant history', true, 200, 409, 'SAME_APP_TARGET_NOT_DEPLOYED'],
+    ['archived history', true, 200, 409, 'SAME_APP_TARGET_NOT_DEPLOYED'],
+    ['Graph network error', true, 200, 503, 'SAME_APP_TARGET_UNAVAILABLE'],
+    ['valid binding', true, 200, 200, undefined],
+  ])('reauthorizes same-app admission and retry: %s', async (scenario, history, graphStatus, status, code) => {
+    const target = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    getLatestDeployedMock.mockResolvedValue(history ? makeJob({ user_id: scenario === 'wrong user history' ? 'other-user' : 'user-1', tenant_id: scenario === 'wrong tenant history' ? 'other-tenant' : 'tenant-1', winget_id: 'Test.App', intune_app_id: target.toLowerCase(), status: 'deployed', archived_at: scenario === 'archived history' ? '2026-01-01T00:00:00Z' : null }) : null);
+    vi.mocked(acquireGraphToken).mockResolvedValue({ accessToken: 'fake-token' } as Awaited<ReturnType<typeof acquireGraphToken>>);
+    const graph = vi.fn().mockResolvedValue(new Response(JSON.stringify({ id: scenario === 'wrong app id' ? '22222222-2222-4222-8222-222222222222' : target.toLowerCase(), '@odata.type': scenario === 'wrong app type' ? '#microsoft.graph.microsoftStoreForBusinessApp' : '#microsoft.graph.win32LobApp' }), { status: graphStatus as number }));
+    if (scenario === 'Graph network error') graph.mockRejectedValue(new Error('synthetic network failure'));
+    vi.stubGlobal('fetch', graph);
+    try {
+      const response = await POST(new NextRequest('http://localhost:3000/api/package', { method: 'POST', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' }, body: JSON.stringify({ items: [makeWin32Item(), makeWin32Item({ updateMode: 'sameApp', targetIntuneAppId: target })] }) }));
+      expect(response.status).toBe(status);
+      if (code) expect(await response.json()).toMatchObject({ code });
+      expect(getLatestDeployedMock).toHaveBeenCalledWith('user-1', 'tenant-1', 'Test.App', target.toLowerCase());
+      if (!history || scenario.endsWith('history')) expect(graph).not.toHaveBeenCalled();
+      else expect(acquireGraphToken).toHaveBeenCalledWith('tenant-1');
+      if (scenario === 'valid binding') {
+        expect(createMock).toHaveBeenCalled();
+        expect(triggerPackagingWorkflowMock).toHaveBeenCalledWith(expect.objectContaining({ updateMode: 'sameApp', targetIntuneAppId: target.toLowerCase(), assignments: undefined, categories: undefined, relationships: undefined }), undefined, expect.anything());
+      } else {
+        expect(createMock).not.toHaveBeenCalled();
+        expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+      }
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('creates a queued local-packager job without Supabase or QA', async () => {
@@ -1285,16 +1371,33 @@ describe('POST /api/package (workflow dispatch)', () => {
     expect(triggerPackagingWorkflowMock.mock.calls[0][0].relationships).toBeUndefined();
   });
 
-  function postSingleItem() {
+  function postSingleItem(overrides: Record<string, unknown> = {}) {
     return POST(new NextRequest('http://localhost:3000/api/package', {
       method: 'POST',
       headers: {
         Authorization: 'Bearer test-token',
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ items: [makeWin32Item()] }),
+      body: JSON.stringify({ items: [makeWin32Item(overrides)] }),
     }));
   }
+
+  it('preserves exact hook text in stored configuration and workflow inputs', async () => {
+    const hooks = { postInstallPowerShell: "  Write-ADTLogEntry -Message 'synthetic'\r\n", postUninstallPowerShell: "Write-ADTLogEntry -Message 'removed'" };
+    const response = await postSingleItem({ psadtConfig: hooks });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(triggerPackagingWorkflowMock.mock.calls[0][0].psadtConfig)).toMatchObject(hooks);
+    const stored = createMock.mock.calls[0][0];
+    expect(stored.package_config.psadtConfig).toMatchObject(hooks);
+  });
+
+  it.each([42, {}, 'x'.repeat(8193)])('rejects malformed PowerShell hooks before jobs or dispatch', async (value) => {
+    const response = await postSingleItem({ psadtConfig: { postInstallPowerShell: value } });
+    expect(response.status).toBe(400);
+    expect(createMock).not.toHaveBeenCalled();
+    expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+  });
+
 
   it('records a security verdict at the dispatch gate as a validation block with its reason', async () => {
     triggerPackagingWorkflowMock.mockRejectedValueOnce(new QaSecurityGateError({
@@ -1421,6 +1524,88 @@ describe('POST /api/package (workflow dispatch)', () => {
     expect(updateMock).toHaveBeenCalledOnce();
     expect(updateMock.mock.calls[0][2]).toMatchObject({ status: 'queued', github_run_id: null });
   });
+  it.each([403, 429])('pins a rejected custom cart dispatch for automatic retry: %s', async status => {
+    triggerPackagingWorkflowMock.mockImplementationOnce(async (_input, _config, options) => {
+      await options.beforeDispatch('b'.repeat(64));
+      throw new WorkflowDispatchRateLimitError(status, new Date(Date.now() + 60000).toISOString());
+    });
+    const response = await POST(new NextRequest('http://localhost/api/package', {
+      method: 'POST', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: [makeWin32Item({ sourceType: 'custom', forceCreate: false })], forceCreate: true }),
+    }));
+    expect(await response.json()).toMatchObject({ jobs: [{ status: 'awaiting_qa' }] });
+    expect(updateMock).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      status: 'awaiting_qa', completed_at: null,
+      error_details: { workflow_dispatch_unconfirmed_identity: 'b'.repeat(64), workflow_dispatch_rate_limit_attempts: 1 },
+      package_config: expect.objectContaining({ sourceType: 'custom', forceCreate: true }),
+    }), expect.objectContaining({ status: 'queued', github_run_id: null, callback_run_id: null, cancelled_at: null, archived_at: null }));
+  });
+
+  it('keeps the stored publisher for custom auto-update rows without a config publisher', () => {
+    const item = makeWin32Item({ sourceType: 'custom', publisher: undefined });
+    const job = { id: 'auto-job', tenant_id: 'test-tenant', winget_id: item.wingetId,
+      display_name: item.displayName, publisher: 'Contoso', is_auto_update: true,
+      version: item.version, package_config: item, architecture: item.architecture,
+      installer_url: item.installerUrl, installer_sha256: item.installerSha256,
+      installer_type: item.installerType } as Parameters<typeof buildStoredJobWorkflowInputs>[0];
+    expect(buildStoredJobWorkflowInputs(job, item, {
+      callbackUrl: 'https://fixture.invalid/callback', qaOverride: false, sanitizeAssignments: true,
+    }).publisher).toBe('Contoso');
+  });
+
+  it.each(['explicit x64', 'omitted architecture', 'padded hash', 'empty publisher', 'omitted publisher'])('rebuilds the same real dispatch identity from the held custom cart row: %s', async variant => {
+    let sent: Parameters<typeof buildStoredJobWorkflowInputs>[2] | undefined;
+    let original: Parameters<NonNullable<typeof actualDispatch.run>>[0] | undefined;
+    triggerPackagingWorkflowMock.mockImplementationOnce(async (input, _config, options) => {
+      original = input;
+      sent = { callbackUrl: input.callbackUrl, qaOverride: Boolean(input.qaOverride), sanitizeAssignments: true };
+      await options.beforeDispatch('b'.repeat(64));
+      throw new WorkflowDispatchRateLimitError(429, new Date(Date.now() + 60000).toISOString());
+    });
+    await POST(new NextRequest('http://localhost/api/package', {
+      method: 'POST', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: [makeWin32Item({ sourceType: 'custom', forceCreate: false,
+        ...(variant === 'omitted architecture' ? { architecture: undefined } : {}),
+        ...(variant === 'padded hash' ? { installerSha256: `  ${'A'.repeat(64)}  ` } : {}),
+        ...(variant === 'empty publisher' ? { publisher: '' } : {}),
+        ...(variant === 'omitted publisher' ? { publisher: undefined } : {}),
+      })], forceCreate: true }),
+    }));
+    const held = { ...createMock.mock.calls[0][0], ...updateMock.mock.calls[0][1] };
+    const rebuilt = buildStoredJobWorkflowInputs(held, held.package_config, sent!);
+    const identities: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('rate limited', { status: 429, headers: { 'retry-after': '60' } })));
+    try {
+      for (const input of [original!, rebuilt]) {
+        await expect(actualDispatch.run!(input, {
+          token: 'synthetic-only', owner: 'fixture-owner', repo: 'fixture-product', workflowsRepo: 'fixture-workflows', workflowFile: 'fixture.yml', ref: 'main',
+        }, { skipRunCapture: true, beforeDispatch: async identity => { identities.push(identity); } })).rejects.toBeInstanceOf(WorkflowDispatchRateLimitError);
+      }
+      expect(identities).toHaveLength(2);
+      expect(identities[1]).toBe(identities[0]);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it.each(['missing hash', 'missing identity', 'plain403', 'unconfirmed', 'race'])('does not resume an unsafe custom cart dispatch: %s', async mode => {
+    if (mode === 'race') updateMock.mockResolvedValueOnce(null);
+    triggerPackagingWorkflowMock.mockImplementationOnce(async (_input, _config, options) => {
+      if (mode !== 'missing identity') await options.beforeDispatch('b'.repeat(64));
+      if (mode === 'plain403') throw new Error('Forbidden');
+      if (mode === 'unconfirmed') throw new WorkflowDispatchUnconfirmedError(503);
+      throw new WorkflowDispatchRateLimitError(429, new Date(Date.now() + 60000).toISOString());
+    });
+    const response = await POST(new NextRequest('http://localhost/api/package', {
+      method: 'POST', headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: [makeWin32Item({ sourceType: 'custom', installerSha256: mode === 'missing hash' ? '' : 'A'.repeat(64) })] }),
+    }));
+    const body = await response.json();
+    if (mode === 'unconfirmed') {
+      expect(body.jobs).toHaveLength(1);
+      expect(updateMock.mock.calls[0][1]).toMatchObject({ status: 'awaiting_qa', error_code: 'WORKFLOW_DISPATCH_UNCONFIRMED',
+        error_details: { workflow_dispatch_unconfirmed_identity: 'b'.repeat(64), workflow_dispatch_unconfirmed_at: expect.any(String) } });
+    } else expect(body.jobs).toEqual([]);
+  });
+
   it('preserves the uncertainty code for a custom app dispatch without a confirmed response', async () => {
     triggerPackagingWorkflowMock.mockRejectedValueOnce(new WorkflowDispatchUnconfirmedError(503));
     const response = await POST(new NextRequest('http://localhost/api/package', {
@@ -1485,6 +1670,30 @@ describe('POST /api/package (workflow dispatch)', () => {
       error: 'Packaging could not schedule its automatic retry. Refresh the deployment status.' }]);
     expect(JSON.stringify(body)).not.toContain('private database fault');
     });
+
+  it('stores a no-candidate architecture refusal as unavailable rather than failed QA', async () => {
+    getLiveInstallersMock.mockResolvedValueOnce([{ architecture: 'arm64', url: 'https://example.com/setup.exe', sha256: 'A'.repeat(64), type: 'exe', scope: 'machine', silentArgs: '/S' }]);
+    ensureQaDemandMock.mockResolvedValueOnce({ state: 'failed', candidateId: null,
+      identity: { executionProfileSha256: 'B'.repeat(64) },
+      failureSummary: 'This app is not currently available for deployment.' });
+    getPackageCompatibilityBlockMock.mockResolvedValueOnce(null);
+    const body = await (await postSingleItem({ architecture: 'arm64' })).json();
+    expect(createMock).toHaveBeenCalledWith(expect.objectContaining({ status: 'failed',
+      error_code: 'ARCHITECTURE_UNAVAILABLE', error_category: 'validation', qa_completed_at: null,
+      qa_candidate_id: null, completed_at: expect.any(String),
+      status_message: 'This app is not currently available for deployment.' }));
+    expect(body.jobs[0].status).toBe('failed');
+    expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps a supported architecture dependency alias on its existing closed QA path', async () => {
+    ensureQaDemandMock.mockResolvedValueOnce({ state: 'failed', candidateId: null,
+      identity: { executionProfileSha256: 'B'.repeat(64) }, failureSummary: 'This app is not currently available for deployment.' });
+    getPackageCompatibilityBlockMock.mockResolvedValueOnce({ code: 'unsupported_dependency_shape', detail: 'Unsupported dependency.' });
+    await postSingleItem();
+    expect(createMock).toHaveBeenCalledWith(expect.objectContaining({ status: 'qa_failed', error_code: 'QA_FAILED_EXECUTION_PROFILE' }));
+    expect(triggerPackagingWorkflowMock).not.toHaveBeenCalled();
+  });
 
   it('reports an unreviewed dependency as unsupported without claiming a failed installation test', async () => {
     ensureQaDemandMock.mockResolvedValueOnce({ state: 'failed', candidateId: null,
@@ -2957,7 +3166,7 @@ describe('POST /api/package (workflow dispatch)', () => {
     ).toBe(true);
   });
 
-  it('defaults allow-available-uninstall to false when never saved', async () => {
+  it('leaves allow-available-uninstall to Intune when never saved', async () => {
     getUserSettingsMock.mockResolvedValue(null);
 
     const request = new NextRequest('http://localhost:3000/api/package', {
@@ -2971,9 +3180,7 @@ describe('POST /api/package (workflow dispatch)', () => {
     await POST(request);
 
     const job = createMock.mock.calls[0][0];
-    expect(
-      (job.package_config as Record<string, unknown>).allowAvailableUninstall
-    ).toBe(false);
+    expect(job.package_config as Record<string, unknown>).not.toHaveProperty('allowAvailableUninstall');
   });
 });
 

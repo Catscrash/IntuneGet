@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
   X,
@@ -22,6 +22,7 @@ import {
   Shield,
   Link2,
 } from 'lucide-react';
+import { PowerShellHooksConfig } from '@/components/PowerShellHooksConfig';
 import { Button } from '@/components/ui/button';
 import {
   AlertDialog,
@@ -93,6 +94,7 @@ export function CartItemConfig({ item, onClose }: CartItemConfigProps) {
   const updateItem = useCartStore((state) => state.updateItem);
   const isStore = isStoreCartItem(item);
   const isWin32 = isWin32CartItem(item);
+  const sameApp = isWin32 && item.updateMode === 'sameApp';
   const isCurated = isWin32 && item.sourceType === 'curated';
   const isEditableWin32 = isWin32 && !isCurated;
   const [curatedSettingsMode, setCuratedSettingsMode] = useState<'tested-defaults' | 'custom'>(
@@ -118,6 +120,24 @@ export function CartItemConfig({ item, onClose }: CartItemConfigProps) {
   const [customRequirementScript, setCustomRequirementScript] = useState(
     isWin32 ? item.customRequirementScript ?? '' : ''
   );
+  const initialAllowAvailableUninstall = isWin32 ? item.allowAvailableUninstall : undefined;
+  const [allowAvailableUninstall, setAllowAvailableUninstall] = useState<boolean | undefined>(
+    initialAllowAvailableUninstall
+  );
+  const handleAllowAvailableUninstallChange = (checked: boolean) => {
+    if (checked) {
+      setAllowAvailableUninstall(true);
+    } else {
+      setAllowAvailableUninstall(initialAllowAvailableUninstall === true ? false : undefined);
+    }
+  };
+  const canSetAllowAvailableUninstallOnCreate =
+    process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL === 'true' ||
+    !process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const showAllowAvailableUninstallToggle =
+    isWin32 &&
+    !sameApp &&
+    canSetAllowAvailableUninstallOnCreate;
   const [categories, setCategories] = useState<IntuneAppCategorySelection[]>(
     item.categories || []
   );
@@ -154,7 +174,8 @@ export function CartItemConfig({ item, onClose }: CartItemConfigProps) {
   const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
   const configSnapshot = JSON.stringify({
     storeInstallExperience, selectedScope, config, assignments, categories,
-    espProfiles, relationships, installCommand, uninstallCommand, description,
+    espProfiles, relationships, allowAvailableUninstall: allowAvailableUninstall ?? null,
+    installCommand, uninstallCommand, description,
     customRequirementScript,
     updatePolicy: updatePolicy ?? null,
     carryOverAssignments,
@@ -265,6 +286,10 @@ export function CartItemConfig({ item, onClose }: CartItemConfigProps) {
         assignments: assignments.length ? assignments : undefined,
         categories: categories.length ? categories : undefined,
         espProfiles: espProfiles.length ? espProfiles : undefined,
+        allowAvailableUninstall:
+          !sameApp && canSetAllowAvailableUninstallOnCreate && typeof allowAvailableUninstall === 'boolean'
+            ? allowAvailableUninstall
+            : undefined,
         updatePolicy,
         assignmentMigration: updatePolicy === 'auto_update'
           ? { carryOverAssignments, removeAssignmentsFromPreviousApp: false } : undefined,
@@ -307,7 +332,7 @@ export function CartItemConfig({ item, onClose }: CartItemConfigProps) {
               item.displayName,
               item.installerType,
               msiProductCode,
-              assignments,
+              sameApp ? [] : assignments,
               customRequirementScript
             )
           : undefined;
@@ -317,18 +342,22 @@ export function CartItemConfig({ item, onClose }: CartItemConfigProps) {
           psadtConfig: sanitizedProcesses
             ? { ...config, processesToClose: sanitizedProcesses.processes }
             : config,
-          assignments: assignments.length > 0 ? assignments : undefined,
-          categories: categories.length > 0 ? categories : undefined,
-          espProfiles: espProfiles.length > 0 ? espProfiles : undefined,
-          relationships: relationships.length > 0 ? relationships : undefined,
+          assignments: !sameApp && assignments.length > 0 ? assignments : undefined,
+          categories: !sameApp && categories.length > 0 ? categories : undefined,
+          espProfiles: !sameApp && espProfiles.length > 0 ? espProfiles : undefined,
+          relationships: !sameApp && relationships.length > 0 ? relationships : undefined,
+          allowAvailableUninstall:
+          !sameApp && canSetAllowAvailableUninstallOnCreate && typeof allowAvailableUninstall === 'boolean'
+            ? allowAvailableUninstall
+            : undefined,
           requirementRules,
-          customRequirementScript: effectiveCustomRequirementScript(assignments, customRequirementScript),
+          customRequirementScript: sameApp ? undefined : effectiveCustomRequirementScript(assignments, customRequirementScript),
           installCommand,
           uninstallCommand,
           description: description.trim() || item.description,
-          updatePolicy,
+          updatePolicy: sameApp ? undefined : updatePolicy,
           assignmentMigration:
-            updatePolicy === 'auto_update'
+            !sameApp && updatePolicy === 'auto_update'
               ? {
                   carryOverAssignments,
                   removeAssignmentsFromPreviousApp: false,
@@ -1292,8 +1321,9 @@ export function CartItemConfig({ item, onClose }: CartItemConfigProps) {
                 </div>
               </ConfigSection>}
 
+              {sameApp && <p className="text-sm text-text-secondary">The existing app ID, assignments, categories, dependencies and supersedence are kept. Change these with Update Settings.</p>}
               {/* Assignment Configuration (all app types) */}
-              <ConfigSection
+              {!sameApp && <ConfigSection
                 title="Assignment Configuration"
                 icon={<Target className="w-4 h-4" />}
                 expanded={expandedSection === 'assignment'}
@@ -1311,10 +1341,20 @@ export function CartItemConfig({ item, onClose }: CartItemConfigProps) {
                     onChange={setCustomRequirementScript}
                   />
                 )}
-              </ConfigSection>
+                {showAllowAvailableUninstallToggle && (
+                  <div className="mt-4 pt-4 border-t border-overlay/10">
+                    <ToggleOption
+                      label="Allow available uninstall"
+                      description="Allow users to uninstall this Win32 app from Company Portal when assigned as Available. Applies to the entire app and is preserved across auto-updates."
+                      checked={allowAvailableUninstall === true}
+                      onChange={handleAllowAvailableUninstallChange}
+                    />
+                  </div>
+                )}
+              </ConfigSection>}
 
               {/* Category Configuration */}
-              <ConfigSection
+              {!sameApp && <ConfigSection
                 title="Category Configuration"
                 icon={<FolderTree className="w-4 h-4" />}
                 expanded={expandedSection === 'category'}
@@ -1324,10 +1364,10 @@ export function CartItemConfig({ item, onClose }: CartItemConfigProps) {
                   categories={categories}
                   onChange={setCategories}
                 />
-              </ConfigSection>
+              </ConfigSection>}
 
               {/* ESP Configuration */}
-              <ConfigSection
+              {!sameApp && <ConfigSection
                 title="Enrollment Status Page"
                 icon={<Shield className="w-4 h-4" />}
                 expanded={expandedSection === 'esp'}
@@ -1339,10 +1379,10 @@ export function CartItemConfig({ item, onClose }: CartItemConfigProps) {
                   mode="pre-deploy"
                   hasRequiredAssignment={assignments.some((a) => a.intent === 'required')}
                 />
-              </ConfigSection>
+              </ConfigSection>}
 
               {/* App Updates (win32 only) */}
-              {isWin32 && <ConfigSection
+              {!sameApp && isWin32 && <ConfigSection
                 title="App Updates"
                 icon={<ArrowUpCircle className="w-4 h-4" />}
                 expanded={expandedSection === 'updates'}
@@ -1362,7 +1402,7 @@ export function CartItemConfig({ item, onClose }: CartItemConfigProps) {
               </ConfigSection>}
 
               {/* Dependencies & Supersedence (win32 only) */}
-              {isEditableWin32 && <ConfigSection
+              {!sameApp && isEditableWin32 && <ConfigSection
                 title="Dependencies & Supersedence"
                 icon={<Link2 className="w-4 h-4" />}
                 expanded={expandedSection === 'dependencies'}
@@ -1534,6 +1574,8 @@ export function CartItemConfig({ item, onClose }: CartItemConfigProps) {
                     />
                     <p className="text-text-muted text-xs mt-1">Override the auto-generated uninstall command</p>
                   </div>
+
+                  <PowerShellHooksConfig config={config} onChange={updateConfig} />
 
                   {/* Post-install commands (#118) */}
                   <div>
@@ -1715,28 +1757,40 @@ interface ToggleOptionProps {
 }
 
 function ToggleOption({ label, description, checked, onChange }: ToggleOptionProps) {
+  const switchId = useId();
+  const labelId = `${switchId}-label`;
+  const descriptionId = `${switchId}-description`;
   return (
-    <label className="flex items-start gap-3 cursor-pointer">
+    <div className="flex items-start gap-3">
       <div className="pt-0.5">
-        <div
+        <button
+          id={switchId}
+          type="button"
+          role="switch"
+          aria-checked={checked}
+          aria-labelledby={labelId}
+          aria-describedby={descriptionId}
+          onClick={() => onChange(!checked)}
           className={cn(
-            'w-10 h-6 rounded-full transition-colors relative',
+            'w-10 h-6 rounded-full transition-colors relative cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/70',
             checked ? 'bg-blue-600' : 'bg-overlay/15'
           )}
-          onClick={() => onChange(!checked)}
         >
-          <div
+          <span
+            aria-hidden="true"
             className={cn(
-              'absolute top-1 w-4 h-4 rounded-full bg-white transition-transform',
+              'block absolute top-1 w-4 h-4 rounded-full bg-white transition-transform',
               checked ? 'translate-x-5' : 'translate-x-1'
             )}
           />
-        </div>
+        </button>
       </div>
       <div>
-        <span className="text-text-primary text-sm font-medium">{label}</span>
-        <p className="text-text-muted text-xs">{description}</p>
+        <label htmlFor={switchId} id={labelId} className="text-text-primary text-sm font-medium cursor-pointer">
+          {label}
+        </label>
+        <p id={descriptionId} className="text-text-muted text-xs">{description}</p>
       </div>
-    </label>
+    </div>
   );
 }

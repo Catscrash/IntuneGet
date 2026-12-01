@@ -28,6 +28,7 @@ import {
   Shield,
   Link2,
 } from 'lucide-react';
+import { PowerShellHooksConfig } from '@/components/PowerShellHooksConfig';
 import { Button } from '@/components/ui/button';
 import {
   AlertDialog,
@@ -42,6 +43,7 @@ import {
 import { cn } from '@/lib/utils';
 import { DeployModeHint } from '@/components/DeployModeHint';
 import { AppIcon } from '@/components/AppIcon';
+import { isWin32CartItem } from '@/types/upload';
 import { AssignmentConfig } from '@/components/AssignmentConfig';
 import { CartUpdatePolicyPicker, type CartUpdatePolicyValue } from '@/components/updates/CartUpdatePolicyPicker';
 import { CategoryConfig } from '@/components/CategoryConfig';
@@ -70,6 +72,7 @@ import { useUpdateAppSettings } from '@/hooks/use-update-app-settings';
 import { useFocusTrap } from '@/hooks/use-focus-trap';
 import type { ReactNode } from 'react';
 import { generateDetectionRules, generateInstallCommand, generateUninstallCommand } from '@/lib/detection-rules';
+import { getClientFeatureFlags } from '@/lib/features';
 import { LEGACY_INTUNE_APP_SOURCE_MARKER } from '@/lib/intune-description';
 import {
   buildCartItemRequirementRules,
@@ -104,6 +107,21 @@ import { useLocaleVariants, usePackageManifest } from '@/hooks/use-packages';
 import { resolveListedWingetVersion } from '@/lib/winget-version';
 import { countryCodeToFlag, cleanPackageName } from '@/lib/locale-utils';
 import { Store } from 'lucide-react';
+import { applyPackageDefaults, pickPackageDefaults } from '@/lib/package-defaults';
+import type { PackageDefaults } from '@/types/user-settings';
+
+// Keep aligned with the hosted runner architecture contract in lib/qa/candidate.ts.
+export const HOSTED_QA_ARCHITECTURES: ReadonlySet<string> = new Set(['x64', 'x86']);
+const HOSTED_QA_ARCH_REASON =
+  'Hosted testing runs on x64 and x86 only, so ARM64 builds cannot be deployed yet.';
+
+function firstSelectableArchitecture(installers: NormalizedInstaller[], hostedGate: boolean): WingetArchitecture | undefined {
+  if (!hostedGate) return installers[0]?.architecture;
+  return (['x64', 'x86', 'arm64'] as WingetArchitecture[]).find(
+    (arch) => installers.some((installer) => installer.architecture === arch)
+      && (!hostedGate || HOSTED_QA_ARCHITECTURES.has(arch))
+  ) ?? installers[0]?.architecture;
+}
 
 interface PackageConfigProps {
   package: NormalizedPackage;
@@ -135,8 +153,22 @@ type ConfigSection =
   | 'branding'
   | 'advanced';
 
-export function PackageConfig({ package: pkg, installers, versions = [], onClose, replaceCartItemId, onAddedToCart, isDeployed = false, deployedConfig, intuneAppId, storeManifest, configurationRefreshNotice }: PackageConfigProps) {
+export function PackageConfig(props: PackageConfigProps) {
+  const { packageDefaultsAccountScope } = useUserSettings();
+  return <AccountPackageConfig key={packageDefaultsAccountScope ?? 0} {...props} />;
+}
+
+function AccountPackageConfig({ package: pkg, installers, versions = [], onClose, replaceCartItemId, onAddedToCart, isDeployed = false, deployedConfig, intuneAppId, storeManifest, configurationRefreshNotice }: PackageConfigProps) {
   const isStoreApp = pkg.appSource === 'store';
+  const canReplaceContent = Boolean(isDeployed && intuneAppId && !isStoreApp && deployedConfig && isWin32CartItem(deployedConfig) && deployedConfig.sourceType !== 'custom');
+  const [updateMode, setUpdateMode] = useState<'create' | 'sameApp'>('create');
+  const retainedSameApp = Boolean(replaceCartItemId && deployedConfig && isWin32CartItem(deployedConfig) && deployedConfig.updateMode === 'sameApp' && deployedConfig.targetIntuneAppId);
+  const sameApp = retainedSameApp || (canReplaceContent && updateMode === 'sameApp');
+  const contentTarget = retainedSameApp && deployedConfig && isWin32CartItem(deployedConfig) ? deployedConfig.targetIntuneAppId : intuneAppId;
+  const hostedQaArchGate = !isStoreApp && getClientFeatureFlags().hostedServices
+    && deployedConfig?.sourceType !== 'custom'
+    && deployedConfig?.sourceType !== 'curated'
+    && !(deployedConfig?.wingetId ?? pkg.id).toLowerCase().startsWith('intuneget.curated.');
 
   // Store app install experience state
   const [storeInstallExperience, setStoreInstallExperience] = useState<'user' | 'system'>('user');
@@ -154,7 +186,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
     const win32Config = deployedConfig && 'architecture' in deployedConfig ? deployedConfig : null;
     const preferred = win32Config?.architecture || 'x64';
     const available = new Set(installers.map((i) => i.architecture));
-    return available.has(preferred) ? preferred : (installers[0]?.architecture || 'x64');
+    return available.has(preferred) ? preferred : (firstSelectableArchitecture(installers, hostedQaArchGate) || 'x64');
   });
   const [selectedScope, setSelectedScope] = useState<WingetScope>(() => {
     const win32Config = deployedConfig && 'installScope' in deployedConfig ? deployedConfig : null;
@@ -207,17 +239,52 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
     }
   }, [showLocaleDropdown]);
 
+  // Saved defaults (#2085) only seed brand new Win32 packages. Deployed
+  // configs, replaced cart items and Store apps keep their own settings.
+  const { packageDefaults: savedPackageDefaults, packageDefaultsStatus, savePackageDefaults } = useUserSettings();
+  const canSeedDefaults = !isDeployed && !deployedConfig && !replaceCartItemId && !isStoreApp;
+  const seedDefaults = canSeedDefaults ? savedPackageDefaults ?? null : null;
+  const defaultsPending = canSeedDefaults && packageDefaultsStatus === 'loading';
+  const configEditedRef = useRef(false);
+  const seededDefaultsRef = useRef<PackageDefaults | null>(seedDefaults);
+
   // PSADT config state - pre-fill from deployed config when available
   const [config, setConfig] = useState<PSADTConfig>(() => {
     const win32Config = deployedConfig && 'psadtConfig' in deployedConfig ? deployedConfig : null;
     if (win32Config?.psadtConfig) {
       return win32Config.psadtConfig;
     }
-    return {
+    return applyPackageDefaults({
       ...DEFAULT_PSADT_CONFIG,
       processesToClose: getDefaultProcessesToClose(pkg.name, installers[0]?.type || 'exe'),
-    };
+    }, seedDefaults);
   });
+
+  // Defaults that finish loading after mount apply once, unless the user has
+  // already changed the config.
+  useEffect(() => {
+    if (!seedDefaults || seededDefaultsRef.current || configEditedRef.current) return;
+    seededDefaultsRef.current = seedDefaults;
+    setConfig((prev) => applyPackageDefaults(prev, seedDefaults));
+  }, [seedDefaults]);
+
+  const [defaultsStatus, setDefaultsStatus] = useState<{ kind: 'saved' | 'cleared' | 'error'; message: string } | null>(null);
+  const [isDefaultsSaving, setIsDefaultsSaving] = useState(false);
+  const saveCurrentAsDefaults = async (clear: boolean) => {
+    if (typeof savePackageDefaults !== 'function' || isDefaultsSaving || packageDefaultsStatus !== 'loaded') return;
+    setIsDefaultsSaving(true);
+    setDefaultsStatus(null);
+    try {
+      await savePackageDefaults(clear ? null : pickPackageDefaults(config));
+      setDefaultsStatus(clear
+        ? { kind: 'cleared', message: 'Saved defaults cleared. New packages use the standard settings.' }
+        : { kind: 'saved', message: 'Saved. New packages you configure will start with these settings.' });
+    } catch (err) {
+      setDefaultsStatus({ kind: 'error', message: err instanceof Error ? err.message : 'Package defaults were not saved.' });
+    } finally {
+      setIsDefaultsSaving(false);
+    }
+  };
 
   // Editable Intune app description (#117). Defaults to the package description;
   // left blank, it falls back to the package default at deploy time. The
@@ -234,14 +301,32 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
   const [customRequirementScript, setCustomRequirementScript] = useState<string>(
     () => (deployedConfig && 'customRequirementScript' in deployedConfig ? deployedConfig.customRequirementScript : undefined) ?? ''
   );
+  const deployedAllowAvailableUninstall =
+    deployedConfig && isWin32CartItem(deployedConfig)
+      ? deployedConfig.allowAvailableUninstall
+      : undefined;
+  const [allowAvailableUninstall, setAllowAvailableUninstall] = useState<boolean | undefined>(
+    deployedAllowAvailableUninstall
+  );
+  const handleAllowAvailableUninstallChange = (checked: boolean) => {
+    if (checked) {
+      setAllowAvailableUninstall(true);
+    } else {
+      setAllowAvailableUninstall(deployedAllowAvailableUninstall === true ? false : undefined);
+    }
+  };
   const [categories, setCategories] = useState<IntuneAppCategorySelection[]>(
     deployedConfig?.categories || []
   );
   const [espProfiles, setEspProfiles] = useState<EspProfileSelection[]>(
     deployedConfig?.espProfiles || []
   );
+  // Keep the baseline paired with this editor's desired state across refetches.
+  const [baselineRelationships] = useState<AppRelationship[]>(
+    () => (deployedConfig?.relationships || []).map(relationship => ({ ...relationship }))
+  );
   const [relationships, setRelationships] = useState<AppRelationship[]>(
-    deployedConfig?.relationships || []
+    () => baselineRelationships.map(relationship => ({ ...relationship }))
   );
   const [updatePolicy, setUpdatePolicy] = useState<CartUpdatePolicyValue>(
     deployedConfig?.updatePolicy
@@ -278,6 +363,13 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
   const [settingsSuccess, setSettingsSuccess] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const canUpdateSettings = isDeployed && !!intuneAppId;
+  const canSetAllowAvailableUninstallOnCreate =
+    process.env.NEXT_PUBLIC_HOSTED_ALLOW_AVAILABLE_UNINSTALL === 'true' ||
+    !process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const showAllowAvailableUninstallToggle =
+    !isStoreApp &&
+    !sameApp &&
+    (canUpdateSettings || canSetAllowAvailableUninstallOnCreate);
 
   // Change detection: categorize modifications as Graph-patchable vs requires-redeploy
   const changeState = useMemo(() => {
@@ -292,7 +384,15 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
       JSON.stringify(categories) !== JSON.stringify(deployedConfig.categories || []);
     const hasEspChanges =
       JSON.stringify(espProfiles) !== JSON.stringify(deployedConfig.espProfiles || []);
-    const hasGraphChanges = hasAssignmentChanges || hasCategoryChanges || hasEspChanges;
+    const hasRelationshipChanges = JSON.stringify(relationships) !== JSON.stringify(baselineRelationships);
+    const hasAllowAvailableUninstallChange =
+      !isStoreApp && (allowAvailableUninstall === true) !== (deployedAllowAvailableUninstall === true);
+    const hasGraphChanges =
+      hasAssignmentChanges ||
+      hasCategoryChanges ||
+      hasEspChanges ||
+      hasRelationshipChanges ||
+      hasAllowAvailableUninstallChange;
 
     // Redeploy-required: version, architecture, scope, locale, PSADT config
     const hasVersionChange = selectedVersion !== deployedConfig.version;
@@ -317,8 +417,8 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
       || hasRequirementScriptChange;
 
     return { hasGraphChanges, hasRedeployChanges };
-  }, [isDeployed, deployedConfig, assignments, categories, espProfiles,
-      selectedVersion, selectedArch, selectedScope, selectedLocale, config, description, pkg.description,
+  }, [isDeployed, isStoreApp, deployedConfig, assignments, categories, espProfiles, allowAvailableUninstall, deployedAllowAvailableUninstall,
+      selectedVersion, selectedArch, selectedScope, selectedLocale, config, description, pkg.description, relationships, baselineRelationships,
       customRequirementScript]);
 
   // Installers always arrive for the package's default (latest) version. When the
@@ -348,7 +448,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
     architectureInstallers.find((installer) => installer.scope === selectedScope) ||
     architectureInstallers.find((installer) => !installer.scope) ||
     architectureInstallers[0] ||
-    effectiveInstallers[0];
+    effectiveInstallers.find((installer) => installer.architecture === firstSelectableArchitecture(effectiveInstallers, hostedQaArchGate));
   const scopeIsAvailable = (scope: WingetScope) =>
     architectureInstallers.some(
       (installer) => !installer.scope || installer.scope === scope
@@ -371,6 +471,9 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
     if (customDetectionActive) lastCustomRulesRef.current = config.detectionRules;
   }, [customDetectionActive, config.detectionRules]);
   const availableArchitectures = [...new Set(effectiveInstallers.map((i) => i.architecture))];
+  const archBlocked = hostedQaArchGate && !!selectedInstaller
+    && !HOSTED_QA_ARCHITECTURES.has(selectedInstaller.architecture);
+  const showArchitectureReason = hostedQaArchGate && availableArchitectures.includes('arm64');
   const availableVersions = versions.length > 0 ? versions : (pkg.versions ?? []);
   const hasMultipleVersions = availableVersions.length > 1;
   const inCart = isStoreApp
@@ -387,7 +490,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
   const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
   const configSnapshot = JSON.stringify({
     storeInstallExperience, selectedVersion, selectedArch, selectedScope,
-    selectedLocale, config, description, assignments, categories,
+    selectedLocale, config, description, assignments, allowAvailableUninstall, categories,
     espProfiles, relationships, customRequirementScript,
   });
   const latestSnapshotRef = useRef(configSnapshot);
@@ -444,9 +547,9 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
       effectiveInstallers.length > 0 &&
       !effectiveInstallers.some((i) => i.architecture === selectedArch)
     ) {
-      setSelectedArch(effectiveInstallers[0].architecture as WingetArchitecture);
+      setSelectedArch(firstSelectableArchitecture(effectiveInstallers, hostedQaArchGate)!);
     }
-  }, [effectiveInstallers, selectedArch]);
+  }, [effectiveInstallers, selectedArch, hostedQaArchGate]);
 
   // Generate detection rules when installer, version, locale, or marker path changes
   // Pass effectiveWingetId so locale variant packages get correct detection markers.
@@ -469,6 +572,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
   }, [selectedInstaller, pkg.name, effectiveWingetId, selectedVersion, config.registryMarkerPath, customDetectionActive]);
 
   const setCustomDetection = (enabled: boolean) => {
+    configEditedRef.current = true;
     setCustomDetectionErrors([]);
     if (enabled) {
       const rules = lastCustomRulesRef.current ?? [createEmptyDetectionRule('registry')];
@@ -484,7 +588,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
   };
 
   const handleAddToCart = async () => {
-    if (addedToCartSuccess) return;
+    if (addedToCartSuccess || defaultsPending || archBlocked) return;
 
     // Store apps don't need an installer
     if (!isStoreApp && !selectedInstaller) return;
@@ -553,6 +657,10 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
 
         addItem({
           appSource: 'win32',
+          ...(deployedConfig && isWin32CartItem(deployedConfig) && deployedConfig.sourceType === 'curated' ? {
+            sourceType: 'curated' as const,
+            curatedReleaseId: deployedConfig.curatedReleaseId,
+          } : {}),
           wingetId: effectiveWingetId,
           displayName,
           publisher: pkg.publisher,
@@ -573,29 +681,29 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
           psadtConfig: sanitizedProcesses
             ? { ...config, processesToClose: sanitizedProcesses.processes }
             : config,
-          assignments: assignments.length > 0 ? assignments : undefined,
+          ...(!sameApp ? { assignments: assignments.length > 0 ? assignments : undefined } : {}),
           requirementRules: buildCartItemRequirementRules(
             displayName,
             selectedInstaller!.type,
             selectedInstaller!.productCode,
-            assignments,
+            sameApp ? [] : assignments,
             customRequirementScript
           ),
-          customRequirementScript: effectiveCustomRequirementScript(assignments, customRequirementScript),
-          categories: categories.length > 0 ? categories : undefined,
-          espProfiles: espProfiles.length > 0 ? espProfiles : undefined,
-          relationships: relationships.length > 0 ? relationships : undefined,
+          ...(!sameApp ? {
+            customRequirementScript: effectiveCustomRequirementScript(assignments, customRequirementScript),
+            categories: categories.length > 0 ? categories : undefined,
+            espProfiles: espProfiles.length > 0 ? espProfiles : undefined,
+            relationships: relationships.length > 0 ? relationships : undefined,
+            allowAvailableUninstall:
+              canSetAllowAvailableUninstallOnCreate && typeof allowAvailableUninstall === 'boolean'
+                ? allowAvailableUninstall
+                : undefined,
+            updatePolicy,
+            assignmentMigration: updatePolicy === 'auto_update' ? { carryOverAssignments, removeAssignmentsFromPreviousApp: false } : undefined,
+            ...(isDeployed ? { forceCreate: true } : {}),
+          } : { updateMode: 'sameApp' as const, targetIntuneAppId: contentTarget!, forceCreate: undefined, assignments: undefined, categories: undefined, espProfiles: undefined, relationships: undefined, allowAvailableUninstall: undefined, assignmentMigration: undefined, customRequirementScript: undefined }),
           localeCode: selectedLocale || undefined,
           iconPath: pkg.iconPath,
-          updatePolicy,
-          assignmentMigration:
-            updatePolicy === 'auto_update'
-              ? {
-                  carryOverAssignments,
-                  removeAssignmentsFromPreviousApp: false,
-                }
-              : undefined,
-          ...(isDeployed ? { forceCreate: true } : {}),
         });
       }
       setAddedToCartSuccess(true);
@@ -614,8 +722,14 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
       await updateSettings({
         intuneAppId,
         wingetId: effectiveWingetId,
-        assignments,
-        categories,
+        assignments: JSON.stringify(assignments) !== JSON.stringify(deployedConfig?.assignments || []) ? assignments : undefined,
+        categories: JSON.stringify(categories) !== JSON.stringify(deployedConfig?.categories || []) ? categories : undefined,
+        relationships: JSON.stringify(relationships) !== JSON.stringify(baselineRelationships) ? relationships : undefined,
+        baselineRelationships,
+        allowAvailableUninstall:
+          !isStoreApp && (allowAvailableUninstall === true) !== (deployedAllowAvailableUninstall === true)
+            ? allowAvailableUninstall === true
+            : undefined,
         customRequirementScript: isStoreApp
           ? undefined
           : effectiveCustomRequirementScript(assignments, customRequirementScript),
@@ -628,10 +742,12 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
   };
 
   const updateConfig = (updates: Partial<PSADTConfig>) => {
+    configEditedRef.current = true;
     setConfig((prev) => ({ ...prev, ...updates }));
   };
 
   const addProcess = () => {
+    configEditedRef.current = true;
     setConfig((prev) => ({
       ...prev,
       processesToClose: [
@@ -642,6 +758,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
   };
 
   const removeProcess = (index: number) => {
+    configEditedRef.current = true;
     setProcessesError(null);
     setConfig((prev) => ({
       ...prev,
@@ -650,6 +767,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
   };
 
   const updateProcess = (index: number, updates: Partial<ProcessToClose>) => {
+    configEditedRef.current = true;
     setProcessesError(null);
     setConfig((prev) => ({
       ...prev,
@@ -661,6 +779,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
 
   // Post-install / post-uninstall command list editors (#118)
   const addCommand = (key: 'postInstallCommands' | 'postUninstallCommands') => {
+    configEditedRef.current = true;
     setConfig((prev) => ({ ...prev, [key]: [...(prev[key] || []), ''] }));
   };
 
@@ -669,6 +788,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
     index: number,
     value: string
   ) => {
+    configEditedRef.current = true;
     setConfig((prev) => ({
       ...prev,
       [key]: (prev[key] || []).map((c, i) => (i === index ? value : c)),
@@ -679,6 +799,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
     key: 'postInstallCommands' | 'postUninstallCommands',
     index: number
   ) => {
+    configEditedRef.current = true;
     setConfig((prev) => ({
       ...prev,
       [key]: (prev[key] || []).filter((_, i) => i !== index),
@@ -874,7 +995,8 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
                 <label className="block text-sm font-medium text-text-muted mb-2">Architecture</label>
                 <div className="flex flex-wrap gap-2">
                   {(['x64', 'x86', 'arm64'] as WingetArchitecture[]).map((arch) => {
-                    const available = availableArchitectures.includes(arch);
+                    const available = availableArchitectures.includes(arch)
+                      && (!hostedQaArchGate || HOSTED_QA_ARCHITECTURES.has(arch));
                     return (
                       <button
                         key={arch}
@@ -894,6 +1016,14 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
                     );
                   })}
                 </div>
+                {showArchitectureReason && (
+                  <p className="mt-2 text-sm text-text-muted" role="status">{HOSTED_QA_ARCH_REASON}</p>
+                )}
+                {archBlocked && selectedInstaller?.architecture !== 'arm64' && (
+                  <p className="mt-2 text-sm text-text-muted" role="status">
+                    Hosted testing runs on x64 and x86 only, so {selectedInstaller?.architecture} builds cannot be deployed yet.
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1072,6 +1202,29 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
                   </button>
                 </div>
               </div>}
+
+              {!isStoreApp && configMode === 'advanced' && typeof savePackageDefaults === 'function' && (
+                <div className="rounded-lg border border-overlay/10 bg-bg-elevated px-3 py-2 text-xs text-text-secondary">
+                  <p>
+                    Save the install behavior, deferral, restart and disk space choices below as your starting point for packages you configure from now on. Commands, detection, processes and branding are never saved. Packages already in your cart keep their settings.
+                  </p>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <button type="button" disabled={isDefaultsSaving || packageDefaultsStatus !== 'loaded'} onClick={() => void saveCurrentAsDefaults(false)} className="rounded-md border border-overlay/15 px-2 py-1 text-text-primary hover:bg-overlay/5 disabled:opacity-50">
+                      {isDefaultsSaving ? 'Saving defaults...' : 'Save as my defaults'}
+                    </button>
+                    {savedPackageDefaults && (
+                      <button type="button" disabled={isDefaultsSaving || packageDefaultsStatus !== 'loaded'} onClick={() => void saveCurrentAsDefaults(true)} className="rounded-md px-2 py-1 text-text-muted hover:text-text-primary disabled:opacity-50">
+                        Clear saved defaults
+                      </button>
+                    )}
+                    {defaultsStatus && (
+                      <span role={defaultsStatus.kind === 'error' ? 'alert' : 'status'} className={defaultsStatus.kind === 'error' ? 'text-red-400' : 'text-text-muted'}>
+                        {defaultsStatus.message}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Installation Behavior (advanced only, win32 only) */}
               {!isStoreApp && (visibleSections === null || visibleSections.includes('behavior')) && <ConfigSection
@@ -1908,7 +2061,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
               </ConfigSection>}
 
               {/* Assignment Configuration (quick + advanced, all app types) */}
-              {(isStoreApp || visibleSections === null || visibleSections.includes('assignment')) && <ConfigSection
+              {!sameApp && (isStoreApp || visibleSections === null || visibleSections.includes('assignment')) && <ConfigSection
                 title="Assignment Configuration"
                 icon={<Target className="w-4 h-4" />}
                 expanded={expandedSection === 'assignment'}
@@ -1926,10 +2079,20 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
                     onChange={setCustomRequirementScript}
                   />
                 )}
+                {showAllowAvailableUninstallToggle && (
+                  <div className="mt-4 pt-4 border-t border-overlay/10">
+                    <ToggleOption
+                      label="Allow available uninstall"
+                      description="Allow users to uninstall this Win32 app from Company Portal when assigned as Available. Applies to the entire app and is preserved across auto-updates."
+                      checked={allowAvailableUninstall === true}
+                      onChange={handleAllowAvailableUninstallChange}
+                    />
+                  </div>
+                )}
               </ConfigSection>}
 
               {/* Category Configuration (quick + advanced, all app types) */}
-              {(isStoreApp || visibleSections === null || visibleSections.includes('category')) && <ConfigSection
+              {!sameApp && (isStoreApp || visibleSections === null || visibleSections.includes('category')) && <ConfigSection
                 title="Category Configuration"
                 icon={<FolderTree className="w-4 h-4" />}
                 expanded={expandedSection === 'category'}
@@ -1942,7 +2105,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
               </ConfigSection>}
 
               {/* ESP Configuration (quick + advanced, all app types) */}
-              {(isStoreApp || visibleSections === null || visibleSections.includes('esp')) && <ConfigSection
+              {!sameApp && (isStoreApp || visibleSections === null || visibleSections.includes('esp')) && <ConfigSection
                 title="Enrollment Status Page"
                 icon={<Shield className="w-4 h-4" />}
                 expanded={expandedSection === 'esp'}
@@ -1957,7 +2120,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
               </ConfigSection>}
 
               {/* App Updates (quick + advanced, win32 only) */}
-              {!isStoreApp && (visibleSections === null || visibleSections.includes('updates')) && <ConfigSection
+              {!sameApp && !isStoreApp && (visibleSections === null || visibleSections.includes('updates')) && <ConfigSection
                 title="App Updates"
                 icon={<ArrowUpCircle className="w-4 h-4" />}
                 expanded={expandedSection === 'updates'}
@@ -1977,7 +2140,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
               </ConfigSection>}
 
               {/* Dependencies & Supersedence (quick + advanced, win32 only) */}
-              {!isStoreApp && (visibleSections === null || visibleSections.includes('dependencies')) && <ConfigSection
+              {!sameApp && !isStoreApp && (visibleSections === null || visibleSections.includes('dependencies')) && <ConfigSection
                 title="Dependencies & Supersedence"
                 icon={<Link2 className="w-4 h-4" />}
                 expanded={expandedSection === 'dependencies'}
@@ -2158,6 +2321,8 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
                     />
                   </div>
 
+                  <PowerShellHooksConfig config={config} onChange={updateConfig} />
+
                   {/* Post-install commands (#118) */}
                   <div>
                     <label className="block text-sm font-medium text-text-secondary mb-2">
@@ -2247,6 +2412,15 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
             {versionInstallerError.message}
           </p>
         )}
+        {(canReplaceContent || retainedSameApp) && <fieldset className="px-4 py-3 space-y-2 border-t border-overlay/10">
+          <legend className="text-sm font-medium">Deployment method</legend>
+          <label className="block text-sm"><input disabled={retainedSameApp} type="radio" name="content-update-mode" value="create" checked={!sameApp} onChange={() => setUpdateMode('create')} /> Create a new app</label>
+          <label className="block text-sm"><input type="radio" name="content-update-mode" value="sameApp" checked={sameApp} onChange={() => setUpdateMode('sameApp')} /> Update this app's content</label>
+          {sameApp && <div className="text-xs text-text-secondary space-y-2">
+            <p>IntuneGet replaces the installer content of this app and keeps its app ID, assignments, categories, dependencies and supersedence. Change these with Update Settings.</p>
+            <p>The app name, version, publisher, description, notes, icon, file name, setup path, install and uninstall commands, architecture, install behavior, return codes, detection and requirement rules, MSI information and minimum Windows version are rewritten from this package. Changes made to those fields directly in Intune will be overwritten.</p>
+          </div>}
+        </fieldset>}
         {/* Footer */}
         <div className="flex-shrink-0 border-t border-overlay/10 p-4 bg-bg-surface/95 space-y-2">
           {settingsSuccess && (
@@ -2261,7 +2435,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
               {settingsError}
             </div>
           )}
-          {canUpdateSettings ? (
+          {canUpdateSettings && !sameApp ? (
             <div className="space-y-2">
               {!changeState.hasGraphChanges && !settingsSuccess && !isUpdating && (
                 <p className="text-text-muted text-xs text-center">
@@ -2298,7 +2472,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
                 </Button>
                 <Button
                   onClick={handleAddToCart}
-                  disabled={(!isStoreApp && (!selectedInstaller || isFetchingVersionInstallers)) || inCart || isAddingToCart || addedToCartSuccess}
+                  disabled={defaultsPending || archBlocked || (!isStoreApp && (!selectedInstaller || isFetchingVersionInstallers)) || inCart || isAddingToCart || addedToCartSuccess}
                   variant="outline"
                   className={cn(
                     'py-5 text-base font-medium',
@@ -2323,7 +2497,7 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
           ) : (
             <Button
               onClick={handleAddToCart}
-              disabled={(!isStoreApp && (!selectedInstaller || isFetchingVersionInstallers)) || inCart || isAddingToCart || addedToCartSuccess}
+              disabled={defaultsPending || archBlocked || (!isStoreApp && (!selectedInstaller || isFetchingVersionInstallers)) || inCart || isAddingToCart || addedToCartSuccess}
               className={cn(
                 'w-full py-5 text-base font-medium',
                 inCart || addedToCartSuccess
@@ -2338,6 +2512,8 @@ export function PackageConfig({ package: pkg, installers, versions = [], onClose
                 </>
               ) : inCart || addedToCartSuccess ? (
                 <Check className="w-5 h-5" />
+              ) : sameApp ? (
+                <>Update Content</>
               ) : isDeployed ? (
                 <>
                   <RefreshCw className="w-5 h-5 mr-2" />

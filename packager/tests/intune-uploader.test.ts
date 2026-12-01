@@ -288,11 +288,11 @@ describe('extractAllowAvailableUninstall', () => {
     expect(extractAllowAvailableUninstall({ allowAvailableUninstall: true })).toBe(true);
   });
 
-  it('defaults to false for absent, malformed or non-boolean input', () => {
-    expect(extractAllowAvailableUninstall({})).toBe(false);
-    expect(extractAllowAvailableUninstall(null)).toBe(false);
-    expect(extractAllowAvailableUninstall('yes')).toBe(false);
-    expect(extractAllowAvailableUninstall({ allowAvailableUninstall: 'true' })).toBe(false);
+  it('leaves the flag unset for absent, malformed or non-boolean input', () => {
+    expect(extractAllowAvailableUninstall({})).toBeUndefined();
+    expect(extractAllowAvailableUninstall(null)).toBeUndefined();
+    expect(extractAllowAvailableUninstall('yes')).toBeUndefined();
+    expect(extractAllowAvailableUninstall({ allowAvailableUninstall: 'true' })).toBeUndefined();
   });
 });
 
@@ -328,9 +328,9 @@ describe('createWin32App and allowAvailableUninstall', () => {
     expect(body.allowAvailableUninstall).toBe(true);
   });
 
-  it('defaults to false, matching Intune', async () => {
+  it('leaves it to Intune, whose default is off, when the job does not say', async () => {
     const body = await bodyFor({});
-    expect(body.allowAvailableUninstall).toBe(false);
+    expect(body).not.toHaveProperty('allowAvailableUninstall');
   });
 });
 

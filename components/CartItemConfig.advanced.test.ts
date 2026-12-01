@@ -88,6 +88,19 @@ describe('cart item advanced options (#162)', () => {
     expect(useCartStore.getState().items[0]).toMatchObject({ psadtConfig: { postInstallCommands: ['second'] } });
   });
 
+  it('renders Allow available uninstall as a keyboard-operable switch button in CartItemConfig', async () => {
+    await render(item());
+    await act(async () => button('Assignment Configuration').click());
+    const sw = [...document.querySelectorAll<HTMLButtonElement>('button[role="switch"]')].find((el) => {
+      const labelId = el.getAttribute('aria-labelledby');
+      return labelId ? document.getElementById(labelId)?.textContent?.includes('Allow available uninstall') : false;
+    });
+    expect(sw).toBeTruthy();
+    expect(sw!.getAttribute('aria-checked')).toBe('false');
+    await act(async () => sw!.click());
+    expect(sw!.getAttribute('aria-checked')).toBe('true');
+  });
+
   it('keeps the current description when the override is cleared', async () => {
     await render(item());
     await openAdvanced();
@@ -95,4 +108,31 @@ describe('cart item advanced options (#162)', () => {
     await save();
     expect(useCartStore.getState().items[0].description).toBe(item().description);
   });
+});
+
+
+describe('PowerShell session hooks', () => {
+  it('saves exact multiline hooks and warns about storage and QA coverage', async () => {
+    await render(item()); await openAdvanced();
+    const install = "  Write-ADTLogEntry -Message 'synthetic'\n";
+    const uninstall = "Write-ADTLogEntry -Message 'removed'";
+    await type(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Post-install PowerShell"]')!, install);
+    await type(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Post-uninstall PowerShell"]')!, uninstall);
+    expect(document.body.textContent).toContain('Do not include secrets');
+    expect(document.body.textContent).toContain('does not validate your custom PowerShell');
+    await save();
+    expect(useCartStore.getState().items[0]).toMatchObject({ psadtConfig: { postInstallPowerShell: install, postUninstallPowerShell: uninstall } });
+  });
+});
+
+it('preserves a content update binding when editing its cart configuration', async () => {
+  const cart = { ...item(), updateMode: 'sameApp' as const, targetIntuneAppId: '44444444-4444-4444-8444-444444444444' };
+  await render(cart);
+  expect(document.body.textContent).toContain('Change these with Update Settings.');
+  expect(document.body.textContent).not.toContain('Assignment Configuration');
+  await save();
+  const stored = useCartStore.getState().items[0] as Win32CartItem;
+  expect(stored.updateMode).toBe('sameApp');
+  expect(stored.targetIntuneAppId).toBe(cart.targetIntuneAppId);
+  for (const field of ['forceCreate', 'assignmentMigration', 'relationships', 'categories', 'assignments', 'espProfiles']) expect((stored as unknown as Record<string, unknown>)[field]).toBeUndefined();
 });

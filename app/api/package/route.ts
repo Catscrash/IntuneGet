@@ -18,7 +18,7 @@ import { logValue } from '@/lib/server-log';
 import { createServerClient, isSupabaseServerConfigured } from '@/lib/supabase';
 import { getDatabase } from '@/lib/db';
 import { readEffectiveSettings } from '@/lib/user-settings-store';
-import { dispatchRateLimitHold, WorkflowDispatchRateLimitError, WorkflowDispatchUnconfirmedError } from '@/lib/workflow-dispatch-rate-limit';
+import { dispatchRateLimitHold, WorkflowDispatchRateLimitError, WorkflowDispatchUnconfirmedError, DISPATCH_IDENTITY_KEY, UNCONFIRMED_AT_KEY } from '@/lib/workflow-dispatch-rate-limit';
 import {
   isGitHubActionsConfigured,
   triggerPackagingWorkflow,
@@ -27,6 +27,7 @@ import {
 import { getAppConfig } from '@/lib/config';
 import { parseAccessToken } from '@/lib/auth-utils';
 import { getFeatureFlags } from '@/lib/features';
+import { isHostedAllowAvailableUninstallEnabled } from '@/lib/allow-available-uninstall';
 import { isValidInstallerUrl, isValidSha256 } from '@/lib/custom-app';
 import { verifyTenantConsent } from '@/lib/msp/consent-verification';
 import { resolveTargetTenantId } from '@/lib/msp/tenant-resolution';
@@ -215,9 +216,39 @@ export async function POST(request: NextRequest) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) {
         return NextResponse.json({ error: 'Invalid package item' }, { status: 400 });
       }
+      const binding = item as unknown as Record<string, unknown>;
+      const sameApp = binding.updateMode === 'sameApp';
+      if ((binding.updateMode !== undefined && binding.updateMode !== 'create' && !sameApp) ||
+          (!sameApp && binding.targetIntuneAppId !== undefined) ||
+          (sameApp && (typeof binding.targetIntuneAppId !== 'string' ||
+            !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(binding.targetIntuneAppId) ||
+            isStoreCartItem(item) || item.sourceType === 'custom' || forceCreate === true ||
+            ['forceCreate', 'sourceIntuneAppId', 'autoSupersede', 'assignmentMigration', 'assignments', 'categories', 'espProfiles', 'relationships', 'allowAvailableUninstall'].some(key => binding[key] !== undefined)))) {
+        return NextResponse.json({ error: 'Same-app content updates are not available yet' }, { status: 400 });
+      }
+      if (binding.allowAvailableUninstall !== undefined) {
+        if (typeof binding.allowAvailableUninstall !== 'boolean') {
+          return NextResponse.json({ error: 'Invalid allowAvailableUninstall setting' }, { status: 400 });
+        }
+        if (isStoreCartItem(item)) {
+          return NextResponse.json({ error: 'Allow available uninstall is only supported for Win32 apps' }, { status: 400 });
+        }
+        if (!getFeatureFlags().localPackager && !isHostedAllowAvailableUninstallEnabled()) {
+          return NextResponse.json(
+            { error: 'Allow available uninstall on new hosted packages is not enabled yet. Configure it after deployment via Update Settings.' },
+            { status: 400 }
+          );
+        }
+      }
       const psadtConfig = (item as unknown as { psadtConfig?: unknown }).psadtConfig;
       if (psadtConfig !== undefined && (psadtConfig === null || typeof psadtConfig !== 'object' || Array.isArray(psadtConfig))) {
         return NextResponse.json({ error: 'Invalid PSADT settings' }, { status: 400 });
+      }
+      for (const field of ['postInstallPowerShell', 'postUninstallPowerShell'] as const) {
+        const value = (psadtConfig as Record<string, unknown> | undefined)?.[field];
+        if (value !== undefined && (typeof value !== 'string' || value.length > 8192)) {
+          return NextResponse.json({ error: 'PowerShell hooks must be strings of at most 8192 characters' }, { status: 400 });
+        }
       }
       const flag = (item as unknown as { psadtConfig?: { customDetection?: unknown } }).psadtConfig?.customDetection;
       if (flag !== undefined && typeof flag !== 'boolean') {
@@ -252,10 +283,11 @@ export async function POST(request: NextRequest) {
         message: block.message, package: { wingetId: block.wingetId }, retryable: false }, { status: 409 });
     }
 
-    // "Allow available uninstall" is a global operator setting rather than a
-    // per-cart choice, so it is stamped onto every item once here. The whole
-    // item becomes the job's package_config further down, so each of the job
-    // creation paths below inherits it without repeating the lookup.
+    // "Allow available uninstall" is a global operator setting that acts as
+    // the default for every new Win32 app; an explicit per-item choice wins.
+    // The whole item becomes the job's package_config further down, so each
+    // of the job creation paths below inherits it without repeating the
+    // lookup. A same-app content update keeps the existing app's value.
     // Deployment-wide settings come from the shared row, so a package is
     // built the same way no matter which admin clicked Deploy.
     const operatorSettings = await readEffectiveSettings(db, userId);
@@ -271,8 +303,14 @@ export async function POST(request: NextRequest) {
       operatorSettings?.appDescriptionSuffix
     );
     for (const item of items) {
-      (item as { allowAvailableUninstall?: boolean }).allowAvailableUninstall =
-        allowAvailableUninstall;
+      if (
+        !isStoreCartItem(item) &&
+        allowAvailableUninstall &&
+        typeof item.allowAvailableUninstall !== 'boolean' &&
+        item.updateMode !== 'sameApp'
+      ) {
+        item.allowAvailableUninstall = true;
+      }
 
       // "Deploy as new app anyway" reaches this route two ways. The cart sets
       // the flag on the item itself; the deployment view resends a stored
@@ -336,6 +374,40 @@ export async function POST(request: NextRequest) {
         // Treat missing appSource as win32 for backward compatibility
         win32Items.push(item as Win32CartItem);
       }
+    }
+
+    // Retry safely re-posts the stored item here, so history and Graph must be
+    // checked anew for the current authenticated user and resolved tenant.
+    for (const item of win32Items) {
+      if (item.updateMode !== 'sameApp') continue;
+      const target = item.targetIntuneAppId!.toLowerCase();
+      try {
+        const deployed = await db.jobs.getLatestDeployed(userId, tenantId, item.wingetId, target);
+        if (!deployed || deployed.user_id !== userId || deployed.tenant_id !== tenantId ||
+            deployed.winget_id !== item.wingetId || deployed.status !== 'deployed' ||
+            deployed.archived_at != null || deployed.intune_app_id?.toLowerCase() !== target) {
+          return NextResponse.json({ error: 'Update target is not an active deployment for this user and tenant',
+            code: 'SAME_APP_TARGET_NOT_DEPLOYED' }, { status: 409 });
+        }
+        const { accessToken } = await acquireGraphToken(tenantId);
+        const response = await fetch(`https://graph.microsoft.com/beta/deviceAppManagement/mobileApps/${target}?$select=id`,
+          { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(10_000) });
+        if (response.status === 404) {
+          return NextResponse.json({ error: 'Update target is no longer available', code: 'SAME_APP_TARGET_MISSING' }, { status: 409 });
+        }
+        if (response.status !== 200) throw new Error('Target verification unavailable');
+        const app = await response.json();
+        if (app?.id?.toLowerCase() !== target || app?.['@odata.type'] !== '#microsoft.graph.win32LobApp') {
+          return NextResponse.json({ error: 'Update target is not the expected Win32 app', code: 'SAME_APP_TARGET_MISSING' }, { status: 409 });
+        }
+        item.targetIntuneAppId = deployed.intune_app_id!.toLowerCase();
+      } catch {
+        return NextResponse.json({ error: 'Could not verify the update target',
+          code: 'SAME_APP_TARGET_UNAVAILABLE', retryable: true }, { status: 503 });
+      }
+    }
+    if (win32Items.some(item => item.updateMode === 'sameApp') && getFeatureFlags().localPackager) {
+      return NextResponse.json({ error: 'Content replacement requires GitHub Actions packaging' }, { status: 400 });
     }
 
     // Publisher licence agreements are accepted per tenant, never per cart.
@@ -855,7 +927,7 @@ export async function POST(request: NextRequest) {
                   wingetId: item.wingetId, version: item.version, architecture: item.architecture || 'x64', installerSha256,
                 }).catch(() => null)) : null;
             const unavailable = qaDemand?.state === 'failed' && !qaDemand.candidateId && !unsupportedMessage
-              ? knownUnavailableDisposition(qaDemand.failureSummary) : null;
+              ? knownUnavailableDisposition(qaDemand.failureSummary, { architecture: item.architecture }) : null;
             // Self-hosted installs have no QA pipeline, so local jobs must remain pollable.
             const initialStatus = isLocalPackagerMode && !supabaseServerConfigured
               ? 'queued'
@@ -966,10 +1038,13 @@ export async function POST(request: NextRequest) {
         // by the workflow concurrency group, preventing Intune URI/SAS bursts.
         const isBatch = pendingDispatches.length > 1;
 
+        const dispatchIdentities = new Map<string, string>();
+        const dispatchTimes = new Map<string, string>();
         const dispatchResults = await Promise.allSettled(
           pendingDispatches.map(async ({ item, jobId, createdAt }) => {
             const installerSha256 = item.installerSha256?.trim() || '';
             const workflowInputs: WorkflowInputs = {
+              ...(item.updateMode === 'sameApp' ? { updateMode: 'sameApp', targetIntuneAppId: item.targetIntuneAppId } : {}),
               jobId,
               tenantId,
               wingetId: item.wingetId,
@@ -982,7 +1057,7 @@ export async function POST(request: NextRequest) {
               }),
               publisher: item.publisher,
               version: item.version,
-              architecture: item.architecture,
+              architecture: item.sourceType === 'custom' ? item.architecture || 'x64' : item.architecture,
               installerUrl: item.installerUrl,
               installerSha256,
               hashValidationMode: installerSha256 ? 'strict' : 'calculate',
@@ -1000,7 +1075,7 @@ export async function POST(request: NextRequest) {
               psadtConfig: item.psadtConfig ? JSON.stringify(item.psadtConfig) : undefined,
               detectionRules: item.detectionRules ? JSON.stringify(item.detectionRules) : undefined,
               requirementRules: item.requirementRules ? JSON.stringify(item.requirementRules) : undefined,
-              assignments: item.assignments
+              assignments: item.updateMode !== 'sameApp' && item.assignments
                 ? JSON.stringify(
                     sanitizeAssignmentsForDispatch(
                       item.assignments,
@@ -1008,12 +1083,15 @@ export async function POST(request: NextRequest) {
                     )
                   )
                 : undefined,
-              categories: item.categories ? JSON.stringify(item.categories) : undefined,
-              espProfiles: item.espProfiles ? JSON.stringify(item.espProfiles) : undefined,
-              relationships: item.relationships && item.relationships.length > 0
+              categories: item.updateMode !== 'sameApp' && item.categories ? JSON.stringify(item.categories) : undefined,
+              espProfiles: item.updateMode !== 'sameApp' && item.espProfiles ? JSON.stringify(item.espProfiles) : undefined,
+              relationships: item.updateMode !== 'sameApp' && item.relationships && item.relationships.length > 0
                 ? JSON.stringify(item.relationships)
                 : undefined,
               installScope: item.installScope,
+              allowAvailableUninstall: item.updateMode !== 'sameApp' && typeof item.allowAvailableUninstall === 'boolean'
+                ? item.allowAvailableUninstall
+                : undefined,
               forceCreate: item.forceCreate || forceCreate,
               qaOverride: item.sourceType === 'curated' ? false : isQaMaintenanceMode() || item.qaOverride,
               securityOverride: item.securityOverride,
@@ -1025,7 +1103,8 @@ export async function POST(request: NextRequest) {
             const triggerResult = await triggerPackagingWorkflow(
               workflowInputs,
               undefined,
-              { skipRunCapture: isBatch, newJobAdmission: item.sourceType !== 'custom' }
+              { skipRunCapture: isBatch, newJobAdmission: item.sourceType !== 'custom',
+                beforeDispatch: async identity => { dispatchIdentities.set(jobId, identity); dispatchTimes.set(jobId, new Date().toISOString()); } }
             );
 
             const updateData: Record<string, unknown> = {
@@ -1065,15 +1144,19 @@ export async function POST(request: NextRequest) {
             const dispatch = pendingDispatches[idx];
             const uncertainCode = result.reason instanceof WorkflowDispatchUnconfirmedError ? result.reason.code : undefined;
             const rateLimit = result.reason instanceof WorkflowDispatchRateLimitError || result.reason instanceof WorkflowDispatchUnconfirmedError ? result.reason : null;
-            // The ordinary QA resume path rebuilds and revalidates hosted inputs.
-            // Custom uploads do not use that path and must not be enqueued here.
-            const rateHold = rateLimit && dispatch?.item.sourceType !== 'custom'
-              ? dispatchRateLimitHold(rateLimit, null) : null;
+            const custom = dispatch?.item.sourceType === 'custom';
+            const identity = dispatch && dispatchIdentities.get(dispatch.jobId);
+            const pinnedCustom = custom && rateLimit &&
+              typeof identity === 'string' && /^[a-f0-9]{64}$/i.test(identity) &&
+              Boolean(dispatch.item.installerSha256?.trim());
+            const rateHold = rateLimit && (!custom || pinnedCustom)
+              ? dispatchRateLimitHold(rateLimit, pinnedCustom ? { [DISPATCH_IDENTITY_KEY]: identity, ...(rateLimit instanceof WorkflowDispatchUnconfirmedError ? { [UNCONFIRMED_AT_KEY]: dispatchTimes.get(dispatch.jobId) ?? new Date().toISOString() } : {}) } : null) : null;
             if (rateHold && dispatch) {
               let retryWriteFailed = false;
               const held = await db.jobs.update(dispatch.jobId, {
                 ...rateHold,
-                ...(rateLimit instanceof WorkflowDispatchUnconfirmedError && forceCreate && !dispatch.item.forceCreate
+                ...(pinnedCustom && rateLimit instanceof WorkflowDispatchUnconfirmedError ? { status_message: 'Checking whether GitHub started packaging. No retry has been sent.' } : {}),
+                ...((rateLimit instanceof WorkflowDispatchUnconfirmedError || pinnedCustom) && forceCreate && !dispatch.item.forceCreate
                   ? { package_config: { ...dispatch.item, forceCreate: true } as unknown as import('@/types/database').Json }
                   : {}),
               }, {

@@ -144,6 +144,20 @@ const SSMS_VISUAL_STUDIO_INSTALLER_WINGET_IDS = [
  */
 export const APPLICATION_PACKAGING_ADAPTERS: readonly ApplicationPackagingAdapter[] = [
   {
+    // The vendor manual section 2.3.2 documents quiet removal. Omit the optional
+    // userfilesdelete flag so its default preserves the user's ELSTER data.
+    // https://download.elster.de/download/authenticator/ElsterAuthenticator-Benutzerhandbuch.pdf
+    wingetId: 'BayerischesLandesamtfuerSteuern.ElsterAuthenticator',
+    reviewedUninstallArguments: ['-q'],
+  },
+  {
+    // Lansweeper's Intune deployment guide documents this removal mode for
+    // the registered LsAgent uninstaller; installation switches are separate.
+    // https://www.lansweeper.com/blog/pro-tips/deploying-lsagent-with-intune/
+    wingetId: 'Lansweeper.LsAgent',
+    reviewedUninstallArguments: ['--mode', 'unattended'],
+  },
+  {
     // WithSecure's Intune deployment guide requires --silent for the registered
     // OneClient uninstaller. QA run 34599096712 captured fs_uninstall_32.exe
     // without arguments and correctly failed while its exact ARP key remained.
@@ -2278,6 +2292,12 @@ const REVIEWED_REGISTRY_UNINSTALL_IDENTITIES: Readonly<Record<string, Readonly<{
   'msys2.msys2': {
     generatedDisplayName: 'MSYS2 Installer',
     registeredDisplayName: 'MSYS2',
+  },
+  // The bootstrapper's catalog title differs from the installed product,
+  // which is registered beside its bundled WebView2 prerequisite.
+  'maxon.maxonapp': {
+    generatedDisplayName: 'Maxon App Installer',
+    registeredDisplayName: 'Maxon App',
   },
   // WinGet 7.2.0 and QA run 34666488057 agree on this unbraced NSIS
   // key. The generated catalog command incorrectly decorates it as an MSI
