@@ -8,7 +8,7 @@ import type { PackageDefaults } from '@/types/user-settings';
  * accepted. Commands, detection, paths, process names, branding, free text and
  * verifyInstall are never part of a saved default.
  */
-const DEPLOY_MODES: readonly DeployMode[] = ['Silent', 'NonInteractive', 'Auto'];
+const DEPLOY_MODES: readonly DeployMode[] = ['Silent', 'NonInteractive', 'Interactive', 'Auto'];
 const RESTART_BEHAVIORS: readonly RestartBehavior[] = ['Suppress', 'Force', 'Prompt'];
 const DIALOG_POSITIONS: readonly DialogPosition[] = [
   'Default', 'Center', 'Top', 'Bottom', 'TopLeft', 'TopRight', 'BottomLeft', 'BottomRight',

@@ -106,6 +106,25 @@ it('disables changes while server settings load and shows explicit scope', async
   expect(document.body.textContent).toContain('Quick add and bulk add use the standard settings');
 });
 
+it('offers and saves the Interactive deploy mode', async () => {
+  mock.defaults = { deployMode: 'Silent' };
+  await render();
+  const label = Array.from(document.querySelectorAll('label')).find((element) => element.textContent?.startsWith('Deploy mode'));
+  const select = label?.querySelector('select') as HTMLSelectElement;
+  expect(Array.from(select.options).map((option) => option.value)).toEqual(['Silent', 'NonInteractive', 'Interactive', 'Auto']);
+  await act(async () => {
+    select.value = 'Interactive';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect(mock.save).toHaveBeenLastCalledWith(expect.objectContaining({ deployMode: 'Interactive' }));
+});
+
+it('says the defaults are shared by everyone managing the deployment', async () => {
+  await render();
+  expect(document.body.textContent).toContain('shared by everyone who manages this deployment');
+  expect(document.body.textContent).not.toContain('requires hosted services');
+});
+
 it('edits one preference while retaining the other saved values', async () => {
   mock.defaults = { deployMode: 'Auto', allowDefer: false, deferTimes: 8 };
   await render();

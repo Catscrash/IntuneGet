@@ -23,6 +23,7 @@ describe('splitSettingsUpdate', () => {
       allowAvailableUninstall: true,
       appDescriptionSuffix: 'by IT',
       virusTotalMaliciousThreshold: 4,
+      packageDefaults: { deployMode: 'Interactive' },
       cartAutoOpenOnAdd: false,
       theme: 'dark',
     });
@@ -33,6 +34,7 @@ describe('splitSettingsUpdate', () => {
       allowAvailableUninstall: true,
       appDescriptionSuffix: 'by IT',
       virusTotalMaliciousThreshold: 4,
+      packageDefaults: { deployMode: 'Interactive' },
     });
     // Cart behaviour and appearance stay personal.
     expect(personal).toEqual({ cartAutoOpenOnAdd: false, theme: 'dark' });

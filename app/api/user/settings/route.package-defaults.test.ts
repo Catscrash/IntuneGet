@@ -2,24 +2,27 @@ import { NextRequest } from 'next/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Settings go through the database abstraction, so they persist with or
-// without Supabase. Package defaults are personal and live in the user's row.
+// without Supabase. `stored` is the user's own row; package defaults are a
+// deployment-wide setting and are written to the shared row. `lastUpsert` is
+// what applies to the user after a save: their row with the shared one on top.
 const h = vi.hoisted(() => {
   const state: { stored: unknown; rows: Record<string, Record<string, unknown>>; lastUpsert: unknown } = {
     stored: null,
     rows: {},
     lastUpsert: null,
   };
+  const personal = () => (state.stored as Record<string, unknown> | null) ?? {};
   const db = {
     userSettings: {
       get: async (id: string) => (id === 'user-a' ? (state.stored as Record<string, unknown> | null) : state.rows[id] ?? null),
       merge: async (id: string, patch: Record<string, unknown>) => {
         if (id === 'user-a') {
-          state.stored = { ...((state.stored as Record<string, unknown> | null) ?? {}), ...patch };
-          state.lastUpsert = state.stored;
-          return state.stored;
+          state.stored = { ...personal(), ...patch };
+        } else {
+          state.rows[id] = { ...(state.rows[id] ?? {}), ...patch };
         }
-        state.rows[id] = { ...(state.rows[id] ?? {}), ...patch };
-        return state.rows[id];
+        state.lastUpsert = { ...personal(), ...(state.rows.__server__ ?? {}) };
+        return id === 'user-a' ? state.stored : state.rows[id];
       },
     },
   };
@@ -133,9 +136,16 @@ describe('package defaults in user settings', () => {
     expect(body.settings.packageDefaults).toEqual({ deployMode: 'Auto' });
   });
 
-  it('keeps defaults in the personal row, not the shared deployment settings', async () => {
-    expect((await patch({ packageDefaults: { allowDefer: true } })).status).toBe(200);
-    expect(h.state.lastUpsert).toEqual({ packageDefaults: { allowDefer: true } });
-    expect(Object.values(h.state.rows).some((row) => 'packageDefaults' in row)).toBe(false);
+  it('stores defaults in the shared row, so every admin starts from the same settings', async () => {
+    expect((await patch({ packageDefaults: { deployMode: 'Interactive', allowDefer: true } })).status).toBe(200);
+    expect(h.state.rows.__server__).toEqual({ packageDefaults: { deployMode: 'Interactive', allowDefer: true } });
+    expect(h.state.stored).toBeNull();
+  });
+
+  it('falls back to a defaults object saved before the setting became shared', async () => {
+    h.state.stored = { packageDefaults: { deployMode: 'Auto' } };
+    expect((await (await get()).json()).settings.packageDefaults).toEqual({ deployMode: 'Auto' });
+    h.state.rows.__server__ = { packageDefaults: null };
+    expect((await (await get()).json()).settings.packageDefaults).toBeNull();
   });
 });

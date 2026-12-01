@@ -47,3 +47,11 @@ it('applies the saved toggle without replacing package specific progress details
   expect(applyPackageDefaults(applied, sanitizePackageDefaults({ progressDialog: { enabled: false } })).progressDialog.enabled).toBe(false);
   expect(applyPackageDefaults(config, null)).toBe(config);
 });
+
+it('keeps every deploy mode the package dialog offers, including Interactive', () => {
+  for (const deployMode of ['Silent', 'NonInteractive', 'Interactive', 'Auto'] as const) {
+    expect(sanitizePackageDefaults({ deployMode })).toEqual({ deployMode });
+    expect(applyPackageDefaults(DEFAULT_PSADT_CONFIG, { deployMode }).deployMode).toBe(deployMode);
+  }
+  expect(sanitizePackageDefaults({ deployMode: 'Loud' })).toBeNull();
+});

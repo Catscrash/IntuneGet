@@ -14,7 +14,7 @@
  */
 
 import type { DatabaseAdapter } from '@/lib/db/types';
-import type { UserSettingsUpdate } from '@/types/user-settings';
+import type { StoredUserSettingsUpdate as UserSettingsUpdate } from '@/types/user-settings';
 
 /**
  * Row id for the shared settings. Not a user id: real ones are UUIDs, so this
@@ -29,6 +29,9 @@ export const SHARED_SETTING_KEYS = [
   'allowAvailableUninstall',
   'appDescriptionSuffix',
   'virusTotalMaliciousThreshold',
+  // How a new package starts out (deploy mode, prompts, deferrals) is a house
+  // rule too: otherwise the same app is configured differently per admin.
+  'packageDefaults',
 ] as const;
 
 export type SharedSettingKey = (typeof SHARED_SETTING_KEYS)[number];
